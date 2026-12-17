@@ -1,6 +1,6 @@
 # strata-r9700: DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-Flash-Next, gpt-oss-120b, Nemotron 3.5 Bolt and Recursive Flint on one Radeon AI PRO R9700
 
-This is [Strata](https://github.com/Niko1221/Strata) 0.2.18 (merged from 0.2.4 through 0.2.12; the measurements below are
+This is [Strata](https://github.com/Niko1221/Strata) 0.2.33 (merged from 0.2.4 through 0.2.33; the measurements below are
 from 0.2.4) tuned for a 32 GB Radeon AI PRO R9700,
 with four more models beside Strata's own. Every model works behind Strata's server, which offers OpenAI- and
 Anthropic-compatible APIs and a web app. Strata's own README is [README-STRATA.md](README-STRATA.md).

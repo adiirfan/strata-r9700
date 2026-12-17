@@ -127,3 +127,5 @@ node_modules/
 
 # programs our tools/r9700 build scripts copy next to the engine source
 /engine/strata-*
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/

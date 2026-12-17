@@ -17,6 +17,6 @@ cmake -S engine -B "$B" -DCMAKE_BUILD_TYPE=Release \
   "-DCMAKE_PREFIX_PATH=$SDK;$SDK/lib/rocm_sysdeps;$SDK/lib/llvm" \
   "-DCMAKE_HIP_FLAGS=-isystem $SDK/include --rocm-path=$SDK --rocm-device-lib-path=$SDK/lib/llvm/amdgcn/bitcode" \
   "-DCMAKE_CXX_FLAGS=-isystem $SDK/include"
-cmake --build "$B" --target strata-inkling -j "$(nproc)"
-mkdir -p engine && rm -f "engine/$NAME" && cp "$B/strata-inkling" "engine/$NAME"   # (rm first: a running server keeps the old file)
+cmake --build "$B" --target strata-inkling-r97 -j "$(nproc)"
+mkdir -p engine && rm -f "engine/$NAME" && cp "$B/strata-inkling-r97" "engine/$NAME"   # (rm first: a running server keeps the old file)
 echo "built engine/$NAME"

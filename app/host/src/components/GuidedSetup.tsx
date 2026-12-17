@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { staleJobIds } from '../lib/onboarding-jobs';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Brand } from './Brand';
 import { Btn, ErrorNotice, Icon, Select } from './ui';
@@ -20,7 +21,7 @@ import { FirstRunLanguage } from './FirstRunLanguage';
 import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
-import { nativeCatalogModels, catalogVersionLabel, startingChoice, HY4_FAMILY } from '../lib/native-catalog';
+import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
 function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
@@ -57,7 +58,7 @@ export function GuidedSetup() {
     const [pending, setPending] = useState(false), [checkingPlan, setCheckingPlan] = useState(false), [error, setError] = useState(''), [calibrate, setCalibrate] = useState(saved?.calibrate ?? true);
     const writes = useRef(Promise.resolve()), leaving = useRef(false), saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null), titleRef = useRef<HTMLHeadingElement>(null);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0];
-    const isHy4Selected = selectedFamily?.family === HY4_FAMILY;
+    const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);
     const version = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const installed = native?.installed?.models.find(m => m.model === version?.id);
     const contextList = native?.catalog?.contexts ?? [131072];
@@ -141,6 +142,15 @@ export function GuidedSetup() {
         return () => { if (saveTimer.current)
             clearTimeout(saveTimer.current); };
     }, [step, family, size, context, vision, directory, profile, calibrate, installJobId, tuneJobId]);
+    /* #8619: a job id saved by an earlier run that the host no longer knows is dropped once, when the host first answers, so step 3 / 4 never waits on a job that is gone. */
+    const jobsChecked = useRef(false);
+    useEffect(() => {
+        if (jobsChecked.current || !native?.available) return;
+        jobsChecked.current = true;
+        const stale = staleJobIds({ installJobId, tuneJobId }, native.jobs, true);
+        if (stale.installJobId !== undefined) setInstallJobId('');
+        if (stale.tuneJobId !== undefined) setTuneJobId('');
+    }, [native?.available]);
     useEffect(() => {
         if (step === 3 && installJob?.state === 'done' && installed?.ready)
             void advance(4).catch(e => setError(e.message));
@@ -205,9 +215,16 @@ export function GuidedSetup() {
     const recommendedRows = recommendedVersions(selectedFamily?.sizes ?? [], native?.catalog?.recommendation);
     const recommendedCards = recommendedRows.map(x => x.v);
     const pickNote = (v: { id: string }) => recommendedRows.find(x => x.v.id === v.id && [PICK_NOTE, OTHER_NOTE].includes(x.r.note))?.r.note ?? '';
-    // The recommended four first, then a list with every other version (the Models page's version list); a family without a recommended set shows them all.
-    const cards = recommendedCards.length ? recommendedCards : selectedFamily?.sizes ?? [];
-    const others = recommendedCards.length ? (selectedFamily?.sizes ?? []).filter(v => !recommendedCards.includes(v)) : [];
+    // The primary choices as cards first, then a More versions dropdown with the rest.
+    const familySizes = selectedFamily?.sizes ?? [];
+    const cards = recommendedCards.length
+        ? recommendedCards
+        : selectedFamily?.family === INKLING_FAMILY
+            ? familySizes.filter(v => !v.custom && isInklingPrimary(v.model))
+            : selectedFamily?.family === 'qwen3.6'
+                ? familySizes.filter(v => !v.custom && v.sourceFamily !== ORNITH_FAMILY)
+                : familySizes;
+    const others = familySizes.filter(v => !cards.includes(v));
     /* A1: what is already on this computer, asked on the "Your model" step with the same plan the Prepare step reads (a look at the files' sizes, nothing is hashed or fetched), for the
        selected version and for each card, one after the other, so a version whose files are here says so on its card instead of showing a download size. Never blocks Continue;
        an error leaves that card as it was. */
@@ -260,8 +277,8 @@ export function GuidedSetup() {
      {tr(folderOpen ? <OnboardingFolder directory={folder} onChoose={(path, ggufFiles) => ggufFiles > 0 && !/strata/i.test(path.split(/[\\/]/).filter(Boolean).pop() ?? '') ? void ownModel(path) : void perform(async () => { await nativeAction('directory', { directory: path }); setDirectory(path); setFolderOpen(false); setPlan(null); })}/> : null)}
     </> : catalogLoading(native) ? <div className="onboard-engine-connect" role="status" aria-live="polite" data-loading="true"><Icon name="gauge" size={24}/><strong>{tr("Checking what your computer can run…")}</strong><small className="muted">{readingSlow ? tr("Still checking. On the first start this can take up to a minute.") : tr("This takes a few seconds.")}</small><div className="onboard-progress" data-indeterminate><span /></div></div> : <div className="onboard-engine-connect"><Icon name="models" size={24}/><strong>{tr("Connect your Strata installation")}</strong><Btn onClick={() => void skip(false, 'Engine')}>{tr("Connect engine")}</Btn></div>)}
    </div> : step === 3 ? <div className="onboard-prepare-stage">
-    <section className="onboard-download"><EngineWarning native={native}/><div className="onboard-download-identity"><Icon name="models" size={19}/><strong>{tr(selectedFamily?.title)}</strong><span>{tr(version ? catalogVersionLabel(version) : '')}</span><small>{tr(version?.model)}</small></div><OnboardingArt kind="download" progress={progress?.percent ?? 0} counter={counter}/><div className="onboard-download-info">
-     {tr(preparing ? <div><strong className="onboard-download-status">{tr(guidedStatusText(installJob?.result?.install, progress))}</strong><div className="onboard-progress" data-indeterminate={!progress}>{tr(progress ? <progress max={100} value={progress.percent ?? 0} aria-label={tr("Current file download progress")}/> : <span />)}</div><div className="onboard-progress-meta"><span>{tr(progress ? `${progress.percent ?? 0}%${Number.isFinite(progress.done_gb) && Number.isFinite(progress.total_gb) ? ` · ${progress.done_gb!.toFixed(1)} / ${progress.total_gb!.toFixed(1)} GB` : ''}` : 'Getting files ready…')}</span><div className="onboard-progress-actions">{tr(eta ? <span aria-live="off">{eta}</span> : null)}<button disabled={pending} onClick={() => void perform(async () => { await nativeAction(`operations/${installJob!.id}/cancel`); })}>{tr("Stop")}</button></div></div><DownloadParts parts={installJob?.result?.install?.parts}/></div> : <>{tr(stopped ? <OnboardingError message={installJob?.error ?? 'Download stopped. Ready when you are.'} onFolder={changeDownloadFolder}/> : null)}{tr(engineNotReadyAfterInstall(installJob?.state, installed?.ready, native?.engine?.usable) ? <div className="engine-warning" role="status"><Icon name="info" size={18}/><div><p>{tr("Your model is downloaded, but the engine for this PC isn't ready yet. Open Settings > About to install it.")}</p></div></div> : null)}{tr(plan?.plan?.disk_short ? <OnboardingError message={plan.plan.disk_short} onFolder={changeDownloadFolder}/> : null)}</>)}
+    <section className="onboard-download"><EngineWarning native={native} family={selectedFamily?.family}/><div className="onboard-download-identity"><Icon name="models" size={19}/><strong>{tr(selectedFamily?.title)}</strong><span>{tr(version ? catalogVersionLabel(version) : '')}</span><small>{tr(version?.model)}</small></div><OnboardingArt kind="download" progress={progress?.percent ?? 0} counter={counter}/><div className="onboard-download-info">
+     {tr(preparing ? <div><strong className="onboard-download-status">{tr(guidedStatusText(installJob?.result?.install, progress))}</strong><div className="onboard-progress" data-indeterminate={!progress}>{tr(progress ? <progress max={100} value={progress.percent ?? 0} aria-label={tr("Current file download progress")}/> : <span />)}</div><div className="onboard-progress-meta"><span>{tr(progress ? `${progress.percent ?? 0}%${Number.isFinite(progress.done_gb) && Number.isFinite(progress.total_gb) ? ` · ${progress.done_gb!.toFixed(1)} / ${progress.total_gb!.toFixed(1)} GB` : ''}` : 'Getting files ready…')}</span><div className="onboard-progress-actions">{tr(eta ? <span aria-live="off">{eta}</span> : null)}<button disabled={pending} onClick={() => void perform(async () => { await nativeAction(`operations/${installJob!.id}/cancel`); })}>{tr("Stop")}</button></div></div><DownloadParts parts={installJob?.result?.install?.parts}/></div> : <>{tr(stopped ? <OnboardingError message={installJob?.error ?? 'Download stopped. Ready when you are.'} onFolder={changeDownloadFolder}/> : null)}{tr(engineNotReadyAfterInstall(installJob?.state, installed?.ready, isHy4Selected ? true : native?.engine?.usable) ? <div className="engine-warning" role="status"><Icon name="info" size={18}/><div><p>{tr("Your model is downloaded, but the engine for this PC isn't ready yet. Open Settings > About to install it.")}</p></div></div> : null)}{tr(plan?.plan?.disk_short ? <OnboardingError message={plan.plan.disk_short} onFolder={changeDownloadFolder}/> : null)}</>)}
      <small className="onboard-download-location" title={tr(folder)}><Icon name="folder" size={16}/><span><span>{tr("Save to")}</span><strong>{tr(modelFolderLabel(folder))}</strong></span>{tr(!preparing ? <button type="button" onClick={changeDownloadFolder}>{tr("Change")}</button> : null)}</small>
     </div></section><OnboardingTour page={tour} onChange={setTour}/>
    </div> : <div className="onboard-tune-stage">
