@@ -35,6 +35,7 @@
 #include <functional>
 #include <memory>
 #include <sstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -103,6 +104,7 @@ __device__ inline void stage_in(float* xs, const float* x, const float* nw, int 
 
 // ---- Q8_0 on the card: int8 rows (K bytes) and fp16 scales (K / 32 a row)
 struct W8 { const int8_t* q; const __half* d; int rows, K; };
+struct W16 { const __half* w; int rows, K; };   // fp16 rows (the prompt path's router, decay / beta and indexer)
 template <int R>
 __device__ inline void q8_rows(W8 W, int r0, const float* xs, int lane, float* acc) {
     const int K = W.K, nc = K / 16;
@@ -667,6 +669,7 @@ struct Block {
     // delta product
     W8 proj{}, gdp_out{};
     const uint16_t* db = nullptr;
+    W16 db16{}, router16{}, ix_wk16{}, ix_wq16{}, ix_wp16{};   // the prompt path's copies
     float *convw = nullptr, *convs = nullptr, *ssm = nullptr;
     const float *A_log = nullptr, *dt_bias = nullptr, *onorm = nullptr;
     // attention
@@ -749,6 +752,21 @@ struct Model {
         }
         loaded += rows * K * 2;
         return d;
+    }
+    // bf16 matrices (rows of K) one after another as fp16 (bf16's 8 mantissa bits fit; values this small stay normal)
+    W16 up_f16(const std::vector<std::string>& names, int K) {
+        std::vector<__half> h;
+        for (const auto& n : names) {
+            const auto& t = st->need(n);
+            if (t.dtype != "BF16" || t.shape.size() != 2 || t.shape[1] != K) { std::fprintf(stderr, "strata-mistral5: %s is not bf16 rows of %d\n", n.c_str(), K); std::exit(1); }
+            const uint16_t* p = (const uint16_t*) t.data;
+            for (size_t i = 0; i < t.elements(); ++i) h.push_back(__float2half(bf2f(p[i])));
+        }
+        __half* d = nullptr;
+        CK(hipMalloc(&d, h.size() * 2));
+        CK(hipMemcpy(d, h.data(), h.size() * 2, hipMemcpyHostToDevice));
+        loaded += h.size() * 2;
+        return W16{d, int(h.size() / K), K};
     }
     // bf16 matrices (rows of K) one after another, quantized to Q8_0 (per 32: d = max|x| / 127)
     W8 up_q8(const std::vector<std::string>& names, int K) {
@@ -835,6 +853,7 @@ struct Model {
                 const std::string a = m + "attention.";
                 b.proj = up_q8({a + "wq.weight", a + "wk.weight", a + "wv.weight", a + "wo_gate.weight"}, kD);
                 b.db = up_bf16({a + "w_decay.weight", a + "w_beta.weight"}, kD);
+                b.db16 = up_f16({a + "w_decay.weight", a + "w_beta.weight"}, kD);
                 b.gdp_out = up_q8({a + "wo.weight"}, kZd);
                 std::vector<float> cw;
                 for (const char* n : {"q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"}) { auto v = to_f32(st->need(a + n)); cw.insert(cw.end(), v.begin(), v.end()); }
@@ -858,6 +877,9 @@ struct Model {
                     b.ix_wk = up_bf16({ix + "wk.weight"}, kD);
                     b.ix_wq = up_bf16({ix + "wq_b.weight"}, kD);
                     b.ix_wp = up_bf16({ix + "weights_proj.weight"}, kD);
+                    b.ix_wk16 = up_f16({ix + "wk.weight"}, kD);
+                    b.ix_wq16 = up_f16({ix + "wq_b.weight"}, kD);
+                    b.ix_wp16 = up_f16({ix + "weights_proj.weight"}, kD);
                     b.ix_qn_w = up_f32(ix + "q_input_norm.weight");
                     b.ix_qn_b = up_f32(ix + "q_input_norm.bias");
                     b.ix_kn_w = up_f32(ix + "k_norm.weight");
@@ -873,6 +895,7 @@ struct Model {
             } else if (b.ffn == 'E') {
                 b.sc_norm = up_f32(f + "shortcut_moe_pre_norm.weight");
                 b.router = up_bf16({f + "gate.weight"}, kD);
+                b.router16 = up_f16({f + "gate.weight"}, kD);
                 b.rbias = up_f32(f + "router_biases");
                 b.lat_down = up_q8({f + "routed_expert_down_proj.weight"}, kD);
                 b.lat_norm = up_f32(f + "routed_expert_norm.weight");
@@ -1208,10 +1231,15 @@ struct Model {
         return host_state[1];
     }
     // ---- the prompt path (m5_prefill.cuh): chunks of up to TC tokens
-    int TC = 0, n_stage = 0;
-    float *pS, *px, *pxsc, *pproj, *pdb, *py, *pupd, *pupd2, *pqkv, *patt, *phid, *plat, *platy, *prl, *pwts, *pYu, *pYd, *pxs, *pxs2;
+    int TC = 0, n_stage = 0, max_passes = 0, max_tiles = 0;
+    hipStream_t sc, sc2;                       // the prompt path's copy streams (staged experts)
+    hipEvent_t ev_copied2[2][2];               // [half][stream]
+    hipEvent_t ev_copied[2], ev_free[2];       // the two staging halves: filled / free again
+    bool half_used[2] = {false, false};
+    size_t n_staged_passes = 0;
+    float *pS, *px, *pxsc, *pproj, *pdb, *py, *pupd, *pupd2, *pqkv, *patt, *phid, *plat, *platy, *prl, *pwts, *pYu = nullptr, *pYd, *pxs, *pxs2;
     float* plog_all = nullptr;
-    uint16_t *pxh, *pxl, *pxh2, *pxl2;
+    uint16_t *pxh, *pxl, *pxh2, *pxl2 = nullptr;
     int *pids, *pidx, *pslot, *psrc, *ptiles;
     float *pixk = nullptr, *pixx = nullptr, *pixq = nullptr, *pixw = nullptr, *pixs = nullptr;
     int *pixl = nullptr, *pixn = nullptr, ix_group = 0;
@@ -1219,54 +1247,73 @@ struct Model {
     uint8_t* stage = nullptr;
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
     const uint8_t** hWp;
-    static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 512; return n; }
+    static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 4096; return n; }
     void pf_alloc(int tc) {
         TC = tc;
-        n_stage = std::getenv("M5_STAGE") ? std::max(8, std::atoi(std::getenv("M5_STAGE"))) : 96;
+        n_stage = std::getenv("M5_STAGE") ? std::max(8, std::atoi(std::getenv("M5_STAGE"))) : 64;
         const size_t R = size_t(TC) * kTop;
+        max_passes = 1 + (kE + n_stage - 1) / n_stage;
+        max_tiles = 3 * int(R / 64 + kE + 1);
+        CK(hipStreamCreateWithFlags(&sc, hipStreamNonBlocking));
+        CK(hipStreamCreateWithFlags(&sc2, hipStreamNonBlocking));
+        for (int h = 0; h < 2; ++h) for (int q = 0; q < 2; ++q) CK(hipEventCreateWithFlags(&ev_copied2[h][q], hipEventDisableTiming));
+        for (int h = 0; h < 2; ++h) { CK(hipEventCreateWithFlags(&ev_copied[h], hipEventDisableTiming)); CK(hipEventCreateWithFlags(&ev_free[h], hipEventDisableTiming)); }
         auto f = [&](float*& p, size_t n) { CK(hipMalloc(&p, n * 4)); };
         auto h = [&](uint16_t*& p, size_t n) { CK(hipMalloc(&p, n * 2)); };
         auto i = [&](int*& p, size_t n) { CK(hipMalloc(&p, n * 4)); };
         f(pS, size_t(TC) * 3 * kD); f(px, size_t(TC) * kD); f(pxsc, size_t(TC) * kD); f(pproj, size_t(TC) * kProj); f(pdb, size_t(TC) * kDB);
         f(py, size_t(TC) * kAq); f(pupd, size_t(TC) * kD); f(pupd2, size_t(TC) * kD); f(pqkv, size_t(TC) * kQkv); f(patt, size_t(TC) * kAq);
         f(phid, size_t(TC) * kFfDense); f(plat, size_t(TC) * kLat); f(platy, size_t(TC) * kLat); f(prl, size_t(TC) * kE); f(pwts, R);
-        f(pYu, R * kFfE); f(pYd, R * kLat); f(pxs, TC); f(pxs2, R);
-        h(pxh, size_t(TC) * kFfDense); h(pxl, size_t(TC) * kFfDense); h(pxh2, R * kFfE); h(pxl2, R * kFfE);
-        i(pids, TC); i(pidx, R); i(pslot, R); i(psrc, R); i(ptiles, 3 * (R / 64 + kE + 1));
-        CK(hipMalloc(&pWp, kE * sizeof(void*)));
+        // (without M5_PF_LO only the router's product reads a lo half: K = kD; the experts' fp32 up result is not kept)
+        const bool lo = pf_lo();
+        if (lo) f(pYu, R * kFfE);
+        f(pYd, R * kLat); f(pxs, TC); f(pxs2, R);
+        h(pxh, size_t(TC) * kFfDense); h(pxl, size_t(TC) * (lo ? kFfDense : kD)); h(pxh2, R * kFfE);
+        if (lo) h(pxl2, R * kFfE);
+        i(pids, TC); i(pidx, R); i(pslot, R); i(psrc, R); i(ptiles, size_t(max_passes) * max_tiles);
+        CK(hipMalloc(&pWp, size_t(max_passes) * kE * sizeof(void*)));
         if (max_ctx > kTopKeys) {   // (scores for ix_group queries at a time: about 256 MB)
             ix_group = int(std::clamp<size_t>((size_t(256) << 20) / (size_t(max_ctx) * 4), 1, size_t(TC)));
             f(pixk, size_t(TC) * kIxD); f(pixx, size_t(TC) * kD); f(pixq, size_t(TC) * kIxH * kIxD); f(pixw, size_t(TC) * kIxH);
             f(pixs, size_t(ix_group) * max_ctx);
             i(pixl, size_t(TC) * kTopKeys); i(pixn, TC);
         }
-        CK(hipMalloc(&stage, size_t(n_stage) * kSlotBytes));
+        CK(hipMalloc(&stage, size_t(2) * n_stage * kSlotBytes));
         CK(hipHostMalloc(&hidx, R * 4, 0)); CK(hipHostMalloc(&hslot, R * 4, 0)); CK(hipHostMalloc(&hsrc, R * 4, 0));
-        CK(hipHostMalloc(&htiles, 3 * (R / 64 + kE + 1) * 4, 0)); CK(hipHostMalloc(&hpos, 8, 0));
-        CK(hipHostMalloc(&hWp, kE * sizeof(void*), 0));
+        CK(hipHostMalloc(&htiles, size_t(max_passes) * max_tiles * 4, 0)); CK(hipHostMalloc(&hpos, 8, 0));
+        CK(hipHostMalloc(&hWp, size_t(max_passes) * kE * sizeof(void*), 0));
     }
-    void gemm(const W8& W, const float* in, const float* nw, int T, float* out, int ldy, int add = 0, int act = 0) {
-        k_split16<<<T, 256, 0, sm>>>(in, nw, W.K, pxh, pxl, pxs);
-        k_gemm8<<<dim3((W.rows + 255) / 256, (T + 63) / 64), 256, 0, sm>>>(W, pxh, pxl, pxs, T, out, ldy, add, act);
+    // M5_PF_LO=1: every prompt-path product with the inputs' second fp16 half (near fp32); by default only the router's
+    static bool pf_lo() { static const bool on = std::getenv("M5_PF_LO") && std::atoi(std::getenv("M5_PF_LO")); return on; }
+    template <class WT>
+    void gemm(const WT& W, const float* in, const float* nw, int T, float* out, int ldy, int add = 0, int act = 0, bool lo = pf_lo()) {
+        k_split16<<<T, 256, 0, sm>>>(in, nw, W.K, pxh, lo ? pxl : nullptr, pxs);
+        const dim3 grid((W.rows + 255) / 256, (T + 63) / 64);
+        if (lo) k_gemm8<WT, true><<<grid, 256, 0, sm>>>(W, pxh, pxl, pxs, T, out, ldy, add, act);
+        else k_gemm8<WT, false><<<grid, 256, 0, sm>>>(W, pxh, pxl, pxs, T, out, ldy, add, act);
     }
     size_t pf_card = 0, pf_staged = 0;
     // the chunk's routed experts (the router reads the shortcut pxsc): the latent sum per token into platy, then the
     // normed, up-projected result into pupd2
     void pf_moe(Block& b, int T) {
         gemm(b.lat_down, pxsc, nullptr, T, plat, kLat);
-        k_pf_mvb<<<dim3(kE / 8, T), 256, 0, sm>>>(b.router, pxsc, kE, kD, prl);
+        gemm(b.router16, pxsc, nullptr, T, prl, kE, 0, 0, true);   // (the choice of experts: near fp32 always)
         k_pf_topk<<<(T + 7) / 8, 256, 0, sm>>>(prl, b.rbias, T, pidx, pwts);
         CK(hipMemcpyAsync(hidx, pidx, size_t(T) * kTop * 4, hipMemcpyDeviceToHost, sm));
-        k_split16<<<T, 256, 0, sm>>>(plat, nullptr, kLat, pxh, pxl, pxs);
+        k_split16<<<T, 256, 0, sm>>>(plat, nullptr, kLat, pxh, pf_lo() ? pxl : nullptr, pxs);
         CK(hipStreamSynchronize(sm));
+        mark("moe route");
         // the experts used, card ones first, then the others in batches of n_stage: one pass each
         std::vector<int> cnt(kE, 0);
-        for (int r = 0; r < T * kTop; ++r) ++cnt[hidx[r]];
+        for (int r = 0; r < T * kTop; ++r) {
+            if (unsigned(hidx[r]) >= unsigned(kE)) { std::fprintf(stderr, "strata-mistral5: expert %d chosen at row %d (the numbers before the router are broken)\n", hidx[r], r); std::exit(1); }
+            ++cnt[hidx[r]];
+        }
         for (int e = 0; e < kE; ++e) heat[b.moe][e] += float(cnt[e]) * heat_inc;
         static const int promote_budget = std::getenv("M5_SWAPS_PROMPT") ? std::atoi(std::getenv("M5_SWAPS_PROMPT")) : 32;
         int promoted = 0;
         std::vector<std::vector<int>> passes(1);
-        int staged = 0;
+        int staged = n_stage;   // (the first staged expert opens pass 1: pass 0 holds only the card's)
         for (int e = 0; e < kE; ++e) if (cnt[e] && b.slot_h[e] >= 0) passes[0].push_back(e);
         for (int e = 0; e < kE; ++e)
             if (cnt[e] && b.slot_h[e] < 0) {
@@ -1289,70 +1336,120 @@ struct Model {
         }
         CK(hipMemcpyAsync(psrc, hsrc, size_t(T) * kTop * 4, hipMemcpyHostToDevice, sm));
         CK(hipMemcpyAsync(pslot, hslot, size_t(T) * kTop * 4, hipMemcpyHostToDevice, sm));
+        // each pass's tables (its own, so nothing waits for a pass to finish before the next is queued)
+        if (int(passes.size()) > max_passes) { std::fprintf(stderr, "strata-mistral5: %zu expert passes (room for %d)\n", passes.size(), max_passes); std::exit(1); }
+        std::vector<int> n_tiles(passes.size(), 0);
+        for (size_t pi = 0; pi < passes.size(); ++pi) {
+            const uint8_t** W = hWp + pi * kE;
+            int* tl = htiles + pi * max_tiles;
+            const int half = pi == 0 ? 0 : int((n_staged_passes + pi - 1) & 1);
+            int j = 0, nt = 0;
+            for (int e : passes[pi]) {
+                if (b.slot_h[e] >= 0) { W[e] = b.slots + size_t(b.slot_h[e]) * kSlotBytes; ++pf_card; }
+                else { W[e] = stage + (size_t(half) * n_stage + j++) * kSlotBytes; ++pf_staged; }
+                for (int o = 0; o < cnt[e]; o += 64) { tl[3 * nt] = e; tl[3 * nt + 1] = start[e] + o; tl[3 * nt + 2] = std::min(64, cnt[e] - o); ++nt; }
+            }
+            n_tiles[pi] = nt;
+        }
+        CK(hipMemcpyAsync(pWp, hWp, passes.size() * kE * sizeof(void*), hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(ptiles, htiles, passes.size() * max_tiles * 4, hipMemcpyHostToDevice, sm));
+        bool moved = false;
         for (size_t pi = 0; pi < passes.size(); ++pi) {
             const auto& p = passes[pi];
             if (p.empty()) continue;
-            int j = 0, nt = 0;
-            for (int e : p) {
-                if (b.slot_h[e] >= 0) { hWp[e] = b.slots + size_t(b.slot_h[e]) * kSlotBytes; ++pf_card; }
-                else {
-                    hWp[e] = stage + size_t(j) * kSlotBytes;
-                    CK(hipMemcpyAsync(stage + size_t(j++) * kSlotBytes, arena + (size_t(b.moe) * kE + e) * kSlotBytes, kSlotBytes, hipMemcpyHostToDevice, sm));
-                    ++pf_staged;
+            const uint8_t** W = hWp + pi * kE;
+            int half = -1;
+            static const bool one_stream = std::getenv("M5_PF_ONESTREAM") != nullptr;   // (a check: copies on the main stream)
+            hipStream_t cs = one_stream ? sm : sc;
+            if (pi > 0) {   // the copy stream fills this pass's staging half (once the pass that used it last is done)
+                half = int(n_staged_passes++ & 1);
+                // (M5_COPY_STREAMS, default 2: the copies split over that many streams, each on its own copy engine)
+                static const int ncs = one_stream ? 1 : std::clamp(std::getenv("M5_COPY_STREAMS") ? std::atoi(std::getenv("M5_COPY_STREAMS")) : 2, 1, 2);
+                hipStream_t css[2] = {cs, ncs > 1 ? sc2 : cs};
+                for (int q = 0; q < ncs; ++q) if (half_used[half]) CK(hipStreamWaitEvent(css[q], ev_free[half], 0));
+                int qi = 0;
+                for (int e : p)
+                    CK(hipMemcpyAsync((void*) W[e], arena + (size_t(b.moe) * kE + e) * kSlotBytes, kSlotBytes, hipMemcpyHostToDevice, css[qi++ % ncs]));
+                for (int q = 0; q < ncs; ++q) {
+                    CK(hipEventRecord(ev_copied2[half][q], css[q]));
+                    CK(hipStreamWaitEvent(sm, ev_copied2[half][q], 0));
                 }
-                for (int o = 0; o < cnt[e]; o += 64) { htiles[3 * nt] = e; htiles[3 * nt + 1] = start[e] + o; htiles[3 * nt + 2] = std::min(64, cnt[e] - o); ++nt; }
             }
-            CK(hipMemcpyAsync(pWp, hWp, kE * sizeof(void*), hipMemcpyHostToDevice, sm));
-            CK(hipMemcpyAsync(ptiles, htiles, size_t(nt) * 3 * 4, hipMemcpyHostToDevice, sm));
-            k_gemm_mx_grp<true><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp, pxh, pxl, pxs, psrc, ptiles, pYu);
-            const int r0 = pass_r0[pi], rn = pass_r1[pi] - r0;
-            k_split16<<<rn, 256, 0, sm>>>(pYu + size_t(r0) * kFfE, nullptr, kFfE, pxh2 + size_t(r0) * kFfE, pxl2 + size_t(r0) * kFfE, pxs2 + r0);
-            k_gemm_mx_grp<false><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp, pxh2, pxl2, pxs2, nullptr, ptiles, pYd);
-            // the hottest of this pass's staged experts move into the coldest card slots (the products that read
-            // them are queued before; the next pass reuses the staging after)
-            if (pi > 0 && adapt_on() && b.n_slots) {
-                std::vector<std::pair<int, int>> st_e;   // (expert, staging index)
-                for (int e : p) st_e.emplace_back(e, int((hWp[e] - stage) / kSlotBytes));
-                std::sort(st_e.begin(), st_e.end(), [&](const auto& a, const auto& c) { return heat[b.moe][a.first] > heat[b.moe][c.first]; });
-                bool moved = false;
-                for (const auto& [e, j] : st_e) {
+            const int nt = n_tiles[pi];
+            if (pf_lo()) {
+                k_gemm_mx_grp<true, true><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh, pxl, pxs, psrc, ptiles + pi * max_tiles, pYu);
+                const int r0 = pass_r0[pi], rn = pass_r1[pi] - r0;
+                k_split16<<<rn, 256, 0, sm>>>(pYu + size_t(r0) * kFfE, nullptr, kFfE, pxh2 + size_t(r0) * kFfE, pxl2 + size_t(r0) * kFfE, pxs2 + r0);
+                k_gemm_mx_grp<false, true><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh2, pxl2, pxs2, nullptr, ptiles + pi * max_tiles, pYd);
+            } else {   // (the up product writes fp16 straight into pxh2: no fp32 copy, no split)
+                k_gemm_mx_grp<true, false><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh, nullptr, pxs, psrc, ptiles + pi * max_tiles, pxh2);
+                k_gemm_mx_grp<false, false><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh2, nullptr, nullptr, nullptr, ptiles + pi * max_tiles, pYd);
+            }
+            // the hottest of this pass's staged experts move into the coldest card slots (after the products that read them)
+            if (half >= 0 && adapt_on() && b.n_slots) {
+                std::vector<int> st_e(p.begin(), p.end());
+                std::sort(st_e.begin(), st_e.end(), [&](int x, int y) { return heat[b.moe][x] > heat[b.moe][y]; });
+                for (int e : st_e) {
                     if (promoted >= promote_budget) break;
                     const int c = coldest(b);
                     if (c < 0 || !worth(b, e, c)) break;
                     const int sl = b.slot_h[c];
-                    CK(hipMemcpyAsync(b.slots + size_t(sl) * kSlotBytes, stage + size_t(j) * kSlotBytes, kSlotBytes, hipMemcpyDeviceToDevice, sm));
+                    CK(hipMemcpyAsync(b.slots + size_t(sl) * kSlotBytes, W[e], kSlotBytes, hipMemcpyDeviceToDevice, sm));
                     b.slot_h[e] = sl;
                     b.slot_h[c] = -1;
                     ++promoted; ++n_swaps; moved = true;
                 }
-                if (moved) push_slots(b);
             }
-            CK(hipStreamSynchronize(sm));   // (the pinned tables and the staging slots are reused by the next pass)
+            if (half >= 0) { CK(hipEventRecord(ev_free[half], sm)); half_used[half] = true; }
         }
+        if (moved) push_slots(b);
+        mark("moe experts");
         k_pf_combine<<<T, 256, 0, sm>>>(platy, pYd, pslot, pwts);
         gemm(b.lat_up, platy, b.lat_norm, T, pupd2, kD);
+        mark("moe latent up");
+    }
+    // M5_PF_PROF=1: the prompt path's time by kind of work (the stream waited on after each: slower, for finding where it goes)
+    std::map<std::string, double> pft;
+    std::chrono::steady_clock::time_point pf_last;
+    static bool pf_prof() { static const bool on = std::getenv("M5_PF_PROF") != nullptr; return on; }
+    void mark(const char* what) {
+        if (!pf_prof()) return;
+        CK(hipStreamSynchronize(sm));
+        const auto now = std::chrono::steady_clock::now();
+        pft[what] += std::chrono::duration<double>(now - pf_last).count();
+        pf_last = now;
     }
     void pf_block(Block& b, int T, int p0) {
         const bool moe = b.ffn == 'E';
+        mark("other");
         k_read<<<T, 1024, 0, sm>>>(pS, b.fac, b.attn_norm, px, moe ? b.fac + 9 : nullptr, b.sc_norm, pxsc);
+        mark("read/write");
         if (moe) pf_moe(b, T);
         if (b.mixer == 'M') {
             gemm(b.proj, px, nullptr, T, pproj, kProj);
-            k_pf_mvb<<<dim3(kDB / 8, T), 256, 0, sm>>>(b.db, px, kDB, kD, pdb);
-            k_gdp_pf<<<kNh, 256, 0, sm>>>(pproj, pdb, T, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, b.onorm, py);
+            gemm(b.db16, px, nullptr, T, pdb, kDB);
+            mark("gdp in");
+            static const bool gdp_old = std::getenv("M5_GDP_OLD") != nullptr;   // (a check: the token-by-token kernel)
+            if (gdp_old) k_gdp_pf<<<dim3(kNh, kGdpG), 256, 0, sm>>>(pproj, pdb, T, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, py);
+            else gdp_two_part(sm, pproj, pdb, T, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, py, phid,
+                              int(size_t(TC) * kFfDense / (size_t(kNh) * kPrF)));   // (phid is free until the FFN)
+            k_gdp_norm<<<T, 256, 0, sm>>>(py, b.onorm);
+            mark("gdp scan");
             gemm(b.gdp_out, py, nullptr, T, pupd, kD);
+            mark("gdp out");
         } else {
             gemm(b.qkv, px, nullptr, T, pqkv, kQkv);
             k_pf_kv<<<T, kHd, 0, sm>>>(pqkv, b.K, b.V, p0);
+            mark("att in");
             const bool sparse = b.KI && p0 + T > kTopKeys;
             if (b.KI) {
-                k_pf_mvb<<<dim3(kIxD / 8, T), 256, 0, sm>>>(b.ix_wk, px, kIxD, kD, pixk);
+                gemm(b.ix_wk16, px, nullptr, T, pixk, kIxD);
                 k_ix_key<<<T, kIxD, 0, sm>>>(pixk, b.ix_kn_w, b.ix_kn_b, b.KI, nullptr, p0);
             }
             if (sparse) {
                 k_ln<<<T, 256, 0, sm>>>(px, b.ix_qn_w, b.ix_qn_b, kD, pixx);
-                k_pf_mvb<<<dim3(kIxH * kIxD / 8, T), 256, 0, sm>>>(b.ix_wq, pixx, kIxH * kIxD, kD, pixq);
-                k_pf_mvb<<<dim3(1, T), 256, 0, sm>>>(b.ix_wp, px, kIxH, kD, pixw);
+                gemm(b.ix_wq16, pixx, nullptr, T, pixq, kIxH * kIxD);
+                gemm(b.ix_wp16, px, nullptr, T, pixw, kIxH);
                 for (int t0 = 0; t0 < T; t0 += ix_group) {
                     const int g = std::min(ix_group, T - t0), nmax = p0 + t0 + g;
                     k_ix_score<<<dim3((nmax + 255) / 256, g), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH, b.KI, nullptr,
@@ -1360,15 +1457,23 @@ struct Model {
                     k_ix_topk<<<g, 1024, 0, sm>>>(pixs, max_ctx, nullptr, p0 + t0, pixl + size_t(t0) * kTopKeys, pixn + t0);
                 }
             }
-            k_pf_att<<<T, 256, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
+            mark("att index");
+            static const bool att_old = std::getenv("M5_PF_ATT_OLD") != nullptr;   // (a check: the earlier one-key-at-a-time kernel)
+            if (att_old) k_pf_att<<<T, 256, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
+            else k_pf_att_mma<<<T, 64, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
+            mark("att core");
             gemm(b.att_out, patt, nullptr, T, pupd, kD);
+            mark("att out");
         }
         k_write<<<dim3(kD / 256, T), 256, 0, sm>>>(pS, pupd, nullptr, b.fac + 3, b.fac + 6);
         if (!b.ffn) return;
         k_read<<<T, 1024, 0, sm>>>(pS, b.fac + 12, b.ffn_norm, px, nullptr, nullptr, nullptr);
+        mark("read/write");
         gemm(b.up, px, nullptr, T, phid, b.up.rows, 0, 1);
         gemm(b.down, phid, nullptr, T, pupd, kD);
+        mark(moe ? "shared expert" : "dense ffn");
         k_write<<<dim3(kD / 256, T), 256, 0, sm>>>(pS, pupd, moe ? pupd2 : nullptr, b.fac + 15, b.fac + 18);
+        mark("read/write");
     }
     // T tokens at positions pos .. pos + T - 1; the last one's logits and next token as a writing step leaves them.
     // row_logits(t): every row's logits (one at a time in logits) when given.
@@ -1376,16 +1481,23 @@ struct Model {
         if (pos + T > max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
         CK(hipMemcpyAsync(pids, toks, size_t(T) * 4, hipMemcpyHostToDevice, sm));
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
+        if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
+        mark("other");
         for (Block& b : B) pf_block(b, T, pos);
+        mark("other");
         heat_tick(T);
         k_read<<<T, 1024, 0, sm>>>(pS, readout, out_norm, px, nullptr, nullptr, nullptr);
         if (row_logits) {
-            if (!plog_all) CK(hipMalloc(&plog_all, size_t(TC) * vocab * 4));
-            gemm(head, px, nullptr, T, plog_all, vocab);
-            for (int t = 0; t < T; ++t) {
-                CK(hipMemcpyAsync(logits, plog_all + size_t(t) * vocab, size_t(vocab) * 4, hipMemcpyDeviceToDevice, sm));
-                CK(hipStreamSynchronize(sm));
-                row_logits(t);
+            constexpr int G = 256;   // (every row's logits, a group of rows at a time)
+            if (!plog_all) CK(hipMalloc(&plog_all, size_t(G) * vocab * 4));
+            for (int t0 = 0; t0 < T; t0 += G) {
+                const int g = std::min(G, T - t0);
+                gemm(head, px + size_t(t0) * kD, nullptr, g, plog_all, vocab);
+                for (int t = 0; t < g; ++t) {
+                    CK(hipMemcpyAsync(logits, plog_all + size_t(t) * vocab, size_t(vocab) * 4, hipMemcpyDeviceToDevice, sm));
+                    CK(hipStreamSynchronize(sm));
+                    row_logits(t0 + t);
+                }
             }
         } else mv(head, px + size_t(T - 1) * kD, nullptr, logits);
         hpos[0] = pos + T - 1;
@@ -1491,6 +1603,11 @@ int main(int argc, char** argv) {
     if (std::getenv("M5_TOKWISE")) m.feed(ids, [&]() { if (lf || top) write_top(); });
     else if (lf || top) m.prefill(ids, [&](int) { write_top(); });
     else m.prefill(ids);
+    if (!m.pft.empty()) {
+        double tot = 0;
+        for (const auto& [k, v] : m.pft) tot += v;
+        for (const auto& [k, v] : m.pft) std::fprintf(stderr, "strata-mistral5: prompt %-14s %7.3f s %5.1f%%\n", k.c_str(), v, 100 * v / tot);
+    }
     if (m.pf_card + m.pf_staged)
         std::fprintf(stderr, "strata-mistral5: prompt experts %zu from the card, %zu copied in\n", m.pf_card, m.pf_staged);
     const double read_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
