@@ -178,18 +178,78 @@ __global__ void __launch_bounds__(256) k_mv8(W8 W, const float* x, const float* 
         if (lane == 0) y[r0 + r] = acc_ ? y[r0 + r] + v : v;
     }
 }
-// y = W . x for bf16 W (rows, K); a warp a row, 8 rows a block
-__global__ void __launch_bounds__(256) k_mvb(const uint16_t* W, const float* x, int rows, int K, float* y) {
-    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+// the same with x straight from memory (cached) and every load of a lane's rows issued before the sums: a warp RPW
+// rows, NCL 16-byte chunks a lane (K up to 512 NCL); no norm
+template <int RPW, int NCL>
+__device__ __forceinline__ void mv8x_dev(int bid, W8 W, const float* __restrict__ x, const float* __restrict__ nw, float* y, int acc_, int act) {
+    const int lane = threadIdx.x & 31, r0 = (bid * 8 + (threadIdx.x >> 5)) * RPW, K = W.K, nc = K / 16;
+    if (r0 >= W.rows) return;
+    float rn = 1.f;   // (x = rmsnorm(x) * nw when nw: each warp sums the squares itself)
+    if (nw) {
+        float ss = 0;
+        for (int i = lane * 4; i < K; i += 128) { const float4 v = *(const float4*) (x + i); ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
+        rn = rsqrtf(warp_sum(ss) / K + kEps);
+    }
+    uint4 w[RPW][NCL];
+    __half d[RPW][NCL];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int i = 0; i < NCL; ++i) {
+            const int c = lane + 32 * i;
+            const bool ok = c < nc && r0 + r < W.rows;
+            w[r][i] = ok ? *(const uint4*) (W.q + size_t(r0 + r) * K + c * 16) : make_uint4(0, 0, 0, 0);
+            d[r][i] = ok ? W.d[size_t(r0 + r) * (K / 32) + (c >> 1)] : __half(0.f);
+        }
+    float a[RPW] = {};
+#pragma unroll
+    for (int i = 0; i < NCL; ++i) {
+        const int c = lane + 32 * i;
+        float xv[16];
+#pragma unroll
+        for (int j = 0; j < 16; j += 4) *(float4*) (xv + j) = c < nc ? *(const float4*) (x + c * 16 + j) : make_float4(0, 0, 0, 0);
+        if (nw && c < nc)
+#pragma unroll
+            for (int j = 0; j < 16; ++j) xv[j] *= rn * nw[c * 16 + j];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint32_t ww[4] = {w[r][i].x, w[r][i].y, w[r][i].z, w[r][i].w};
+            float t = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) t += float(int8_t(ww[j] >> (8 * b))) * xv[j * 4 + b];
+            a[r] += __half2float(d[r][i]) * t;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = warp_sum(a[r]);
+        if (act == 1) v = relu2c(v);
+        if (lane == 0 && r0 + r < W.rows) y[r0 + r] = acc_ ? y[r0 + r] + v : v;
+    }
+}
+template <int RPW, int NCL>
+__global__ void __launch_bounds__(256) k_mv8x(W8 W, const float* __restrict__ x, const float* __restrict__ nw, float* y, int acc_, int act) {
+    mv8x_dev<RPW, NCL>(blockIdx.x, W, x, nw, y, acc_, act);
+}
+// y = W . x for bf16 W (rows, K, K a multiple of 256); a warp a row, 8 rows a block; 16 bytes a lane a load, four at once
+__device__ __forceinline__ void mvb_dev(int bid, const uint16_t* W, const float* x, int rows, int K, float* y) {
+    const int r = bid * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (r >= rows) return;
     float acc = 0;
-    for (int i = lane * 2; i < K; i += 64) {
-        const uint32_t w = *(const uint32_t*) (W + size_t(r) * K + i);
-        acc += __uint_as_float(w << 16) * x[i] + __uint_as_float(w & 0xffff0000u) * x[i + 1];
+#pragma unroll 4
+    for (int i = lane * 8; i < K; i += 256) {
+        const uint4 w = *(const uint4*) (W + size_t(r) * K + i);
+        const float4 x0 = *(const float4*) (x + i), x1 = *(const float4*) (x + i + 4);
+        acc += __uint_as_float(w.x << 16) * x0.x + __uint_as_float(w.x & 0xffff0000u) * x0.y + __uint_as_float(w.y << 16) * x0.z +
+               __uint_as_float(w.y & 0xffff0000u) * x0.w + __uint_as_float(w.z << 16) * x1.x + __uint_as_float(w.z & 0xffff0000u) * x1.y +
+               __uint_as_float(w.w << 16) * x1.z + __uint_as_float(w.w & 0xffff0000u) * x1.w;
     }
     acc = warp_sum(acc);
     if (lane == 0) y[r] = acc;
 }
+__global__ void __launch_bounds__(256) k_mvb(const uint16_t* W, const float* x, int rows, int K, float* y) { mvb_dev(blockIdx.x, W, x, rows, K, y); }
 
 __global__ void k_embed(const uint16_t* table, const int* state, float* S) {   // a bf16 row into all three streams
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -223,6 +283,42 @@ __global__ void __launch_bounds__(1024) k_read(const float* S, const float* f, c
             const int i = threadIdx.x + j * 1024;
             o[i] = x[j] * r * w[i];
         }
+    }
+}
+// the writing step's k_write and the next k_read in one block of 1024: each thread writes its 3 values of the streams,
+// then reads them for the next part
+__global__ void __launch_bounds__(1024) k_write_read(float* S, const float* u, const float* wr, const float* ret, const float* f,
+                                                     const float* nw, float* out, const float* f2, const float* nw2, float* out2) {
+    __shared__ float red[32];
+    float s0[3], s1[3], s2[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        const float v = u[i];
+        s0[j] = S[i] * ret[0] + wr[0] * v;
+        s1[j] = S[kD + i] * ret[1] + wr[1] * v;
+        s2[j] = S[2 * kD + i] * ret[2] + wr[2] * v;
+        S[i] = s0[j]; S[kD + i] = s1[j]; S[2 * kD + i] = s2[j];
+    }
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* ff = pass ? f2 : f;
+        if (!ff) break;
+        const float* w = pass ? nw2 : nw;
+        float* o = pass ? out2 : out;
+        float x[3], ss = 0;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            x[j] = ff[0] * s0[j] + ff[1] * s1[j] + ff[2] * s2[j];
+            ss += x[j] * x[j];
+        }
+        const float r = rsqrtf(block_sum(ss, red) / kD + kEps);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int i = threadIdx.x + j * 1024;
+            o[i] = x[j] * r * w[i];
+        }
+        __syncthreads();   // (red is used again)
     }
 }
 // S_i = S_i * ret[i] + wr[i] * (u + u2); grid (kD / 256, T)
@@ -504,9 +600,17 @@ __global__ void __launch_bounds__(128) k_router(const float* xsc, const uint16_t
     __syncthreads();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     float acc = 0;
-    for (int i = lane * 2; i < kD; i += 64) {
-        const uint32_t w = *(const uint32_t*) (R + size_t(r) * kD + i);
-        acc += __uint_as_float(w << 16) * xs[i] + __uint_as_float(w & 0xffff0000u) * xs[i + 1];
+    constexpr int NL = kD / 256;   // (16 bytes a lane a load, all of a row's loads first)
+    uint4 wl[NL];
+#pragma unroll
+    for (int j = 0; j < NL; ++j) wl[j] = *(const uint4*) (R + size_t(r) * kD + lane * 8 + j * 256);
+#pragma unroll
+    for (int j = 0; j < NL; ++j) {
+        const int i = lane * 8 + j * 256;
+        const uint4 w = wl[j];
+        acc += __uint_as_float(w.x << 16) * xs[i] + __uint_as_float(w.x & 0xffff0000u) * xs[i + 1] + __uint_as_float(w.y << 16) * xs[i + 2] +
+               __uint_as_float(w.y & 0xffff0000u) * xs[i + 3] + __uint_as_float(w.z << 16) * xs[i + 4] + __uint_as_float(w.z & 0xffff0000u) * xs[i + 5] +
+               __uint_as_float(w.w << 16) * xs[i + 6] + __uint_as_float(w.w & 0xffff0000u) * xs[i + 7];
     }
     acc = warp_sum(acc);
     if (lane == 0) logits[r] = acc;
@@ -516,44 +620,51 @@ __global__ void __launch_bounds__(128) k_router(const float* xsc, const uint16_t
     __syncthreads();
     if (!last) return;
     __threadfence();
-    __shared__ float key[kE], sg[kE], bv[4], picked[kTop];
-    __shared__ int bi[4];
+    __shared__ float key[kE], sg[kE], picked[kTop];
+    __shared__ int sidx[kTop];
     for (int i = threadIdx.x; i < kE; i += 128) {
         sg[i] = sigm(((volatile float*) logits)[i]);
         key[i] = sg[i] + rb[i];
     }
     __syncthreads();
-    for (int k = 0; k < kTop; ++k) {
-        float v = -INFINITY;
-        int i = 0;
-        for (int j = threadIdx.x; j < kE; j += 128) if (key[j] > v) { v = key[j]; i = j; }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(v, o, 32);
-            const int oi = __shfl_xor(i, o, 32);
-            if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+    // the top kTop by one warp, the keys in registers (lane l: experts l, l + 32, ...): the best kTop times, ties to the
+    // lower number; no block-wide waits
+    if (threadIdx.x < 32) {
+        constexpr int M = kE / 32;
+        float kv[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) kv[m] = key[lane + 32 * m];
+        for (int k = 0; k < kTop; ++k) {
+            float v = -INFINITY;
+            int i = kE;
+#pragma unroll
+            for (int m = 0; m < M; ++m) if (kv[m] > v) { v = kv[m]; i = lane + 32 * m; }
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(v, o, 32);
+                const int oi = __shfl_xor(i, o, 32);
+                if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) if (lane + 32 * m == i) kv[m] = -INFINITY;
+            if (lane == 0) { sidx[k] = i; picked[k] = sg[i]; }
         }
-        if (lane == 0) { bv[threadIdx.x >> 5] = v; bi[threadIdx.x >> 5] = i; }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            float b = bv[0];
-            int j = bi[0];
-            for (int w = 1; w < 4; ++w) if (bv[w] > b || (bv[w] == b && bi[w] < j)) { b = bv[w]; j = bi[w]; }
-            idx[k] = j;
-            picked[k] = sg[j];
-            key[j] = -INFINITY;
-        }
-        __syncthreads();
+    }
+    __syncthreads();
+    // (the 10 choices finished by 10 threads at once: their slot lookups in parallel)
+    if (threadIdx.x < kTop) {
+        const int k = threadIdx.x, e = sidx[k];
+        float t = 0;
+#pragma unroll
+        for (int j = 0; j < kTop; ++j) t += picked[j];
+        const float w = picked[k] / t * kRScale;
+        idx[k] = e;
+        wts[k] = w;
+        ridx[k] = slot[e];
+        if (S) { S->idx[k] = e; S->w[k] = w; }
     }
     if (S) for (int i = threadIdx.x; i < kLat; i += 128) S->x[i] = lat[i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        float t = 0;
-        for (int k = 0; k < kTop; ++k) t += picked[k];
-        for (int k = 0; k < kTop; ++k) {
-            wts[k] = picked[k] / t * kRScale;
-            ridx[k] = slot[idx[k]];
-            if (S) { S->idx[k] = idx[k]; S->w[k] = wts[k]; }
-        }
         *done = 0;
         if (S) {
             __threadfence_system();
@@ -565,29 +676,138 @@ __global__ void __launch_bounds__(128) k_router(const float* xsc, const uint16_t
     }
 }
 // the chosen experts the card holds: act[k][r] = relu2c(up_k . lat); grid kTop * kFfE / 32
-__global__ void __launch_bounds__(256) k_moe_up(const float* lat, const uint8_t* slots, const int* ridx, float* act) {
+__device__ __forceinline__ const uint8_t* slot_at(const uint8_t* slots, const uint8_t* slots2, int n1, int sl) {
+    return sl < n1 ? slots + size_t(sl) * kSlotBytes : slots2 + size_t(sl - n1) * kSlotBytes;
+}
+__global__ void __launch_bounds__(256) k_moe_up(const float* lat, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* act) {
     const int row = blockIdx.x * kMvRows, k = row / kFfE, sl = ridx[k];
     if (sl < 0) return;
     __shared__ float xs[kLat];
     stage_in(xs, lat, nullptr, kLat);
     const int lane = threadIdx.x & 31, r0 = row % kFfE + (threadIdx.x >> 5) * kMvRpw;
     float a[kMvRpw] = {};
-    mx_rows<kMvRpw>(up_of(slots + size_t(sl) * kSlotBytes), kLat, r0, xs, lane, a);
+    mx_rows<kMvRpw>(up_of(slot_at(slots, slots2, n1, sl)), kLat, r0, xs, lane, a);
 #pragma unroll
     for (int r = 0; r < kMvRpw; ++r) {
         const float v = warp_sum(a[r]);
         if (lane == 0) act[k * kFfE + r0 + r] = relu2c(v);
     }
 }
+// x into shared memory with 4 floats of padding after every 32 (a 4-bit block's values): lanes reading different
+// blocks then hit different banks
+__device__ __forceinline__ void stage_pad(float* xs, const float* x, int n) {
+    for (int i = threadIdx.x; i < n; i += 256) xs[i + (i >> 5) * 4] = x[i];
+    __syncthreads();
+}
+// the card's chosen experts' up products, 8 rows a warp in two groups of 4: 8 lanes a row, 3 blocks a lane (a row is
+// 24 blocks); grid kTop * kFfE / 64
+constexpr int kUpRw = 8, kDnRw = 4;
+__device__ __forceinline__ void moe_up_dev(int bid, const float* lat, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* act) {
+    const int row = bid * (8 * kUpRw), k = row / kFfE, sl = ridx[k];
+    if (sl < 0) return;
+    constexpr int nb = kLat / 32;
+    static_assert(nb == 24, "the up rows are 24 blocks");
+    __shared__ float xs[nb * 36];
+    const int lane = threadIdx.x & 31, r0 = row % kFfE + (threadIdx.x >> 5) * kUpRw, rr = lane >> 3, b0 = (lane & 7) * 3;
+    const M4 W = up_of(slot_at(slots, slots2, n1, sl));
+    uint4 q[2][3];
+    uint32_t e[2][3];
+#pragma unroll
+    for (int g = 0; g < 2; ++g)
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int r = r0 + g * 4 + rr;
+            q[g][i] = *(const uint4*) (W.q + size_t(r) * (kLat / 2) + (b0 + i) * 16);
+            e[g][i] = W.e[size_t(r) * nb + b0 + i];
+        }
+    stage_pad(xs, lat, kLat);   // (after the weight loads are on their way)
+    float a0 = 0, a1 = 0;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        a0 += mx_block(q[0][i], e[0][i], xs + (b0 + i) * 36);
+        a1 += mx_block(q[1][i], e[1][i], xs + (b0 + i) * 36);
+    }
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) { a0 += __shfl_xor(a0, o, 32); a1 += __shfl_xor(a1, o, 32); }
+    if ((lane & 7) == 0) {
+        act[k * kFfE + r0 + rr] = relu2c(a0);
+        act[k * kFfE + r0 + 4 + rr] = relu2c(a1);
+    }
+}
+__global__ void __launch_bounds__(256) k_moe_up2(const float* lat, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* act) {
+    moe_up_dev(blockIdx.x, lat, slots, slots2, n1, ridx, act);
+}
+// y[k][r] = down_k . act_k: a warp 4 rows, two at a time, lane blocks lane + 32 i (a row is 128 blocks), the padded x;
+// grid (kLat / 32, kTop)
+__device__ __forceinline__ void moe_down_dev(int bx, int by, const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
+    const int k = by, sl = ridx[k];
+    if (sl < 0) return;
+    constexpr int nb = kFfE / 32;
+    __shared__ float xs[nb * 36];
+    const int lane = threadIdx.x & 31, r0 = bx * (8 * kDnRw) + (threadIdx.x >> 5) * kDnRw;
+    const M4 W = down_of(slot_at(slots, slots2, n1, sl));
+    // a lane's blocks lane, lane + 32, ...: the first block's 4 rows loaded before the staging, the next one's while
+    // summing the current one
+    uint4 q[kDnRw], qn[kDnRw];
+    uint32_t e[kDnRw], en[kDnRw];
+#pragma unroll
+    for (int g = 0; g < kDnRw; ++g) {
+        q[g] = *(const uint4*) (W.q + size_t(r0 + g) * (kFfE / 2) + lane * 16);
+        e[g] = W.e[size_t(r0 + g) * nb + lane];
+    }
+    stage_pad(xs, act + k * kFfE, kFfE);
+    float a[kDnRw] = {};
+    for (int b = lane; b < nb; b += 32) {
+        const int bn = b + 32 < nb ? b + 32 : b;   // (the last round loads its own block again: no branch)
+#pragma unroll
+        for (int g = 0; g < kDnRw; ++g) {
+            qn[g] = *(const uint4*) (W.q + size_t(r0 + g) * (kFfE / 2) + bn * 16);
+            en[g] = W.e[size_t(r0 + g) * nb + bn];
+        }
+#pragma unroll
+        for (int g = 0; g < kDnRw; ++g) a[g] += mx_block(q[g], e[g], xs + b * 36);
+#pragma unroll
+        for (int g = 0; g < kDnRw; ++g) { q[g] = qn[g]; e[g] = en[g]; }
+    }
+#pragma unroll
+    for (int g = 0; g < kDnRw; ++g) {
+        const float v = warp_sum(a[g]);
+        if (lane == 0) y[k * kLat + r0 + g] = v;
+    }
+}
+__global__ void __launch_bounds__(256) k_moe_down2(const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
+    moe_down_dev(blockIdx.x, blockIdx.y, act, slots, slots2, n1, ridx, y);
+}
+// ---- independent products in one launch (each launch costs the card a few microseconds of idle time): the first
+// nblk blocks do one product, the rest the other
+template <int RPW, int NCL>   // the delta product's proj (Q8) and its decay / beta rows (bf16), both from x
+__global__ void __launch_bounds__(256) k_proj_db(W8 W, const float* x, float* y, int nblk, const uint16_t* Wb, int rowsb, float* yb) {
+    if (int(blockIdx.x) < nblk) mv8x_dev<RPW, NCL>(blockIdx.x, W, x, nullptr, y, 0, 0);
+    else mvb_dev(blockIdx.x - nblk, Wb, x, rowsb, kD, yb);
+}
+template <int RPW, int NCL>   // the shared expert's up product (relu2c) and the card's chosen experts' up products
+__global__ void __launch_bounds__(256) k_up_both(W8 W, const float* x, float* hid, int nblk, const float* lat, const uint8_t* slots,
+                                                 const uint8_t* slots2, int n1, const int* ridx, float* act) {
+    if (int(blockIdx.x) < nblk) mv8x_dev<RPW, NCL>(blockIdx.x, W, x, nullptr, hid, 0, 1);
+    else moe_up_dev(blockIdx.x - nblk, lat, slots, slots2, n1, ridx, act);
+}
+template <int RPW, int NCL>   // the shared expert's down product and the chosen experts' down products
+__global__ void __launch_bounds__(256) k_down_both(W8 W, const float* hid, float* upd, int nblk, const float* act, const uint8_t* slots,
+                                                   const uint8_t* slots2, int n1, const int* ridx, float* ye) {
+    if (int(blockIdx.x) < nblk) { mv8x_dev<RPW, NCL>(blockIdx.x, W, hid, nullptr, upd, 0, 0); return; }
+    constexpr int nx = kLat / (8 * kDnRw);
+    const int id = blockIdx.x - nblk;
+    moe_down_dev(id % nx, id / nx, act, slots, slots2, n1, ridx, ye);
+}
 // y[k][r] = down_k . act_k; grid (kLat / 32, kTop)
-__global__ void __launch_bounds__(256) k_moe_down(const float* act, const uint8_t* slots, const int* ridx, float* y) {
+__global__ void __launch_bounds__(256) k_moe_down(const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
     const int k = blockIdx.y, sl = ridx[k];
     if (sl < 0) return;
     __shared__ float xs[kFfE];
     stage_in(xs, act + k * kFfE, nullptr, kFfE);
     const int lane = threadIdx.x & 31, r0 = blockIdx.x * kMvRows + (threadIdx.x >> 5) * kMvRpw;
     float a[kMvRpw] = {};
-    mx_rows<kMvRpw>(down_of(slots + size_t(sl) * kSlotBytes), kFfE, r0, xs, lane, a);
+    mx_rows<kMvRpw>(down_of(slot_at(slots, slots2, n1, sl)), kFfE, r0, xs, lane, a);
 #pragma unroll
     for (int r = 0; r < kMvRpw; ++r) {
         const float v = warp_sum(a[r]);
@@ -685,6 +905,8 @@ struct Block {
     W8 lat_down{}, lat_up{};
     uint8_t* slots = nullptr;
     int n_slots = 0;
+    uint8_t* slots2 = nullptr;        // n_lend more slots in the prompt buffers, used while writing (slot numbers n_slots and up)
+    int n_lend = 0;
     int* slot = nullptr;
     std::vector<int> slot_h;
 };
@@ -940,6 +1162,7 @@ struct Model {
         CK(hipHostMalloc(&host_state, 8, 0));
         pf_alloc(chunk());
         load_experts();
+        lend_setup();
         reset();
     }
 
@@ -1052,19 +1275,50 @@ struct Model {
     }
 
     void mv(const W8& W, const float* in, const float* nw, float* out, int acc = 0, int act = 0) {
-        k_mv8<<<W.rows / kMvRows, 256, W.K * 4, sm>>>(W, in, nw, out, acc, act);
+        // (k_mv8x where it fits: no norm, K <= 4096; two rows a warp for the narrow or long matrices)
+        static const bool old_mv = std::getenv("M5_MV_OLD") != nullptr;
+        const int ncl = (W.K + 511) / 512;
+        if (old_mv || W.K % 16 || W.K % 128 || ncl > 8) { k_mv8<<<W.rows / kMvRows, 256, W.K * 4, sm>>>(W, in, nw, out, acc, act); return; }
+        const bool two = W.K >= 4096 || W.rows <= 3072;
+        const int blocks = (W.rows / (two ? 2 : 1) + 7) / 8;
+#define M5_MVX(n) case n: if (two) k_mv8x<2, n><<<blocks, 256, 0, sm>>>(W, in, nw, out, acc, act); else k_mv8x<1, n><<<blocks, 256, 0, sm>>>(W, in, nw, out, acc, act); break;
+        switch (ncl) { M5_MVX(1) M5_MVX(2) M5_MVX(3) M5_MVX(4) M5_MVX(5) M5_MVX(6) M5_MVX(7) M5_MVX(8) }
+#undef M5_MVX
     }
     // block i of a writing step (kernels only)
+    // (each part's write also does the next part's read: M5_SPLIT_RW=1 keeps them apart)
+    static bool merge_on() { static const bool on = !std::getenv("M5_NO_MERGE"); return on; }   // (M5_NO_MERGE=1: one launch a product)
+    static bool split_rw() { static const bool on = std::getenv("M5_SPLIT_RW") != nullptr; return on; }
+    void write_then(const float* wr, const float* ret, const float* f, const float* nw, float* o, const float* f2, const float* nw2, float* o2) {
+        if (split_rw()) {
+            k_write<<<kD / 256, 256, 0, sm>>>(S, upd, nullptr, wr, ret);
+            k_read<<<1, 1024, 0, sm>>>(S, f, nw, o, f2, nw2, o2);
+        } else k_write_read<<<1, 1024, 0, sm>>>(S, upd, wr, ret, f, nw, o, f2, nw2, o2);
+    }
+    // the write at the end of block b, with the read for what comes next (the next block's start or the head)
+    void write_next(const Block& b, const float* wr, const float* ret) {
+        const size_t bi = size_t(&b - B.data());
+        if (bi + 1 < B.size()) {
+            const Block& n = B[bi + 1];
+            const bool nm = n.ffn == 'E';
+            write_then(wr, ret, n.fac, n.attn_norm, x, nm ? n.fac + 9 : nullptr, n.sc_norm, xsc);
+        } else write_then(wr, ret, readout, out_norm, x, nullptr, nullptr, nullptr);
+    }
     void record_block(const Block& b) {
         const bool moe = b.ffn == 'E';
-        k_read<<<1, 1024, 0, sm>>>(S, b.fac, b.attn_norm, x, moe ? b.fac + 9 : nullptr, b.sc_norm, xsc);
+        if (&b == B.data()) k_read<<<1, 1024, 0, sm>>>(S, b.fac, b.attn_norm, x, moe ? b.fac + 9 : nullptr, b.sc_norm, xsc);
         if (moe) {
             mv(b.lat_down, xsc, nullptr, lat);
             k_router<<<kE / 4, 128, 0, sm>>>(xsc, b.router, b.rbias, lat, rl, idx, wts, b.slot, ridx, done, hy_s_dev, hy_ctr);
         }
         if (b.mixer == 'M') {
-            mv(b.proj, x, nullptr, proj);
-            k_mvb<<<kDB / 8, 256, 0, sm>>>(b.db, x, kDB, kD, db);
+            if (merge_on() && b.proj.rows == kProj && b.proj.K == kD) {
+                const int nb = kProj / 8;
+                k_proj_db<1, kD / 512><<<nb + kDB / 8, 256, 0, sm>>>(b.proj, x, proj, nb, b.db, kDB, db);
+            } else {
+                mv(b.proj, x, nullptr, proj);
+                k_mvb<<<kDB / 8, 256, 0, sm>>>(b.db, x, kDB, kD, db);
+            }
             k_gdp_dec<<<kNh, 256, 0, sm>>>(proj, db, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, b.onorm, y);
             mv(b.gdp_out, y, nullptr, upd);
         } else {
@@ -1082,21 +1336,34 @@ struct Model {
             k_att_merge<<<kHq, kHd, 0, sm>>>(part, att);
             mv(b.att_out, att, nullptr, upd);
         }
-        k_write<<<kD / 256, 256, 0, sm>>>(S, upd, nullptr, b.fac + 3, b.fac + 6);
-        if (!b.ffn) return;
-        k_read<<<1, 1024, 0, sm>>>(S, b.fac + 12, b.ffn_norm, x, nullptr, nullptr, nullptr);
+        if (!b.ffn) { write_next(b, b.fac + 3, b.fac + 6); return; }
+        write_then(b.fac + 3, b.fac + 6, b.fac + 12, b.ffn_norm, x, nullptr, nullptr, nullptr);
+        static const bool moe_old = std::getenv("M5_MOE_OLD") != nullptr;
+        if (moe && !moe_old && merge_on() && b.up.rows == kFfSh && b.up.K == kD && b.down.rows == kD && b.down.K == kFfSh) {
+            const int nu = kFfSh / 8, nd = kD / 8;   // (one row a warp in the down launch: fewer registers, so the experts' blocks keep more waves)
+            k_up_both<1, kD / 512><<<nu + kTop * kFfE / (8 * kUpRw), 256, 0, sm>>>(b.up, x, hid, nu, lat, b.slots, b.slots2, b.n_slots, ridx, act);
+            k_down_both<1, kFfSh / 512><<<nd + kTop * kLat / (8 * kDnRw), 256, 0, sm>>>(b.down, hid, upd, nd, act, b.slots, b.slots2, b.n_slots, ridx, ye);
+            k_moe_combine<<<(kLat + 255) / 256, 256, 0, sm>>>(laty, ye, ridx, wts, hy_s_dev, hy_ctr);
+            mv(b.lat_up, laty, b.lat_norm, upd, 1);
+            write_next(b, b.fac + 15, b.fac + 18);
+            return;
+        }
         mv(b.up, x, nullptr, hid, 0, 1);
         mv(b.down, hid, nullptr, upd);
         if (moe) {
-            k_moe_up<<<kTop * kFfE / kMvRows, 256, 0, sm>>>(lat, b.slots, ridx, act);
-            k_moe_down<<<dim3(kLat / kMvRows, kTop), 256, 0, sm>>>(act, b.slots, ridx, ye);
+            if (moe_old) {
+                k_moe_up<<<kTop * kFfE / kMvRows, 256, 0, sm>>>(lat, b.slots, b.slots2, b.n_slots, ridx, act);
+                k_moe_down<<<dim3(kLat / kMvRows, kTop), 256, 0, sm>>>(act, b.slots, b.slots2, b.n_slots, ridx, ye);
+            } else {
+                k_moe_up2<<<kTop * kFfE / (8 * kUpRw), 256, 0, sm>>>(lat, b.slots, b.slots2, b.n_slots, ridx, act);
+                k_moe_down2<<<dim3(kLat / (8 * kDnRw), kTop), 256, 0, sm>>>(act, b.slots, b.slots2, b.n_slots, ridx, ye);
+            }
             k_moe_combine<<<(kLat + 255) / 256, 256, 0, sm>>>(laty, ye, ridx, wts, hy_s_dev, hy_ctr);
             mv(b.lat_up, laty, b.lat_norm, upd, 1);
         }
-        k_write<<<kD / 256, 256, 0, sm>>>(S, upd, nullptr, b.fac + 15, b.fac + 18);
+        write_next(b, b.fac + 15, b.fac + 18);
     }
-    void record_head() {
-        k_read<<<1, 1024, 0, sm>>>(S, readout, out_norm, x, nullptr, nullptr, nullptr);
+    void record_head() {   // (x was read by the last block's write)
         mv(head, x, nullptr, logits);
         k_argmax64<<<64, 1024, 0, sm>>>(logits, vocab, state, best, done2);
     }
@@ -1125,31 +1392,61 @@ struct Model {
         return c;
     }
     bool worth(const Block& b, int e_in, int e_out) const { return heat[b.moe][e_in] > 1.25f * heat[b.moe][e_out] + 2.f * heat_inc; }
+    static uint8_t* slot_ptr(const Block& b, int sl) {
+        return sl < b.n_slots ? b.slots + size_t(sl) * kSlotBytes : b.slots2 + size_t(sl - b.n_slots) * kSlotBytes;
+    }
     void push_slots(Block& b) {
         CK(hipMemcpyAsync(b.slot, b.slot_h.data(), kE * 4, hipMemcpyHostToDevice, sm));
         CK(hipStreamSynchronize(sm));   // (slot_h may change again before a pageable copy is done)
     }
+    // the writing step's swaps: the cold expert leaves the card's table at once (the CPU takes it), the hot one is copied
+    // in on the copy stream and enters the table once the copy is done (no wait for the copy)
+    hipEvent_t ev_swap = nullptr;
+    std::vector<std::array<int, 3>> swap_q;   // block, expert, slot
+    void swap_poll(bool wait) {
+        if (swap_q.empty()) return;
+        if (wait) CK(hipEventSynchronize(ev_swap));
+        else if (hipEventQuery(ev_swap) != hipSuccess) { (void) hipGetLastError(); return; }
+        std::vector<char> touched(B.size(), 0);
+        for (const auto& q : swap_q) {
+            Block& b = B[q[0]];
+            if (b.slot_h[q[1]] >= 0) continue;   // (on the card another way meanwhile: the slot stays free)
+            b.slot_h[q[1]] = q[2];
+            touched[q[0]] = 1;
+        }
+        for (size_t bi = 0; bi < B.size(); ++bi) if (touched[bi]) push_slots(B[bi]);
+        swap_q.clear();
+    }
     void adapt_after_step() {
         heat_tick(1);
-        if (!adapt_on() || missed.empty()) { missed.clear(); return; }
+        swap_poll(false);
+        if (!adapt_on() || missed.empty() || !swap_q.empty()) { missed.clear(); return; }
         static const int budget = std::getenv("M5_SWAPS") ? std::atoi(std::getenv("M5_SWAPS")) : 2;
         std::sort(missed.begin(), missed.end(), [&](const auto& a, const auto& c) { return heat[B[a.first].moe][a.second] > heat[B[c.first].moe][c.second]; });
-        int done = 0;
+        std::vector<char> touched(B.size(), 0);
         for (const auto& mm : missed) {
-            if (done >= budget) break;
+            if (int(swap_q.size()) >= budget) break;
             Block& b = B[mm.first];
             if (b.slot_h[mm.second] >= 0 || !b.n_slots) continue;
+            bool queued = false;
+            for (const auto& q : swap_q) queued |= q[0] == mm.first && q[1] == mm.second;
+            if (queued) continue;
             const int c = coldest(b);
             if (c < 0 || !worth(b, mm.second, c)) continue;
-            const int sl = b.slot_h[c];
-            CK(hipMemcpyAsync(b.slots + size_t(sl) * kSlotBytes, arena + (size_t(b.moe) * kE + mm.second) * kSlotBytes, kSlotBytes, hipMemcpyHostToDevice, sm));
-            b.slot_h[mm.second] = sl;
+            swap_q.push_back({mm.first, mm.second, b.slot_h[c]});
             b.slot_h[c] = -1;
-            push_slots(b);
+            touched[mm.first] = 1;
             ++n_swaps;
-            ++done;
         }
         missed.clear();
+        if (swap_q.empty()) return;
+        for (size_t bi = 0; bi < B.size(); ++bi) if (touched[bi]) push_slots(B[bi]);   // (syncs sm: no step reads the slots now)
+        for (const auto& q : swap_q) {
+            const Block& b = B[q[0]];
+            CK(hipMemcpyAsync(slot_ptr(b, q[2]), arena + (size_t(b.moe) * kE + q[1]) * kSlotBytes, kSlotBytes, hipMemcpyHostToDevice, sc));
+        }
+        if (!ev_swap) CK(hipEventCreateWithFlags(&ev_swap, hipEventDisableTiming));
+        CK(hipEventRecord(ev_swap, sc));
     }
     void save_profile() const {
         if (profile_out.empty()) return;
@@ -1199,6 +1496,7 @@ struct Model {
     void step() {
         if (pos >= max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
         static const bool no_graph = std::getenv("M5_NO_GRAPH") != nullptr;
+        lend_start();
         m5_cpu::set_active(true);
         if (no_graph) {
             k_embed<<<kD / 256, 256, 0, sm>>>(embed, state, S);
@@ -1224,6 +1522,7 @@ struct Model {
         m5_cpu::set_active(false);
         ++pos;
         adapt_after_step();
+        lend_poll();
     }
     int next_token() {
         CK(hipMemcpyAsync(host_state, state, 8, hipMemcpyDeviceToHost, sm));
@@ -1248,6 +1547,69 @@ struct Model {
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
     const uint8_t** hWp;
     static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 4096; return n; }
+    // ---- the prompt buffers lent to experts while writing: filled at the first writing step after a prompt (on the copy
+    // stream, the slots used once the copies are done), handed back at the next prompt piece. M5_NO_LEND=1: off
+    uint8_t* lend_base = nullptr;
+    size_t lend_bytes = 0;
+    hipEvent_t ev_lend;
+    int lend_st = 0;                                  // 0 idle, 1 copying, 2 in use
+    std::vector<std::array<int, 3>> lend_q;           // block, expert, slot
+    void lend_setup() {
+        if (std::getenv("M5_NO_LEND") || !n_moe) return;
+        int m = int(lend_bytes / (size_t(kSlotBytes) * n_moe)), used = 0;
+        for (Block& b : B) {
+            if (b.ffn != 'E' || !b.n_slots) continue;
+            b.n_lend = std::min(m, kE - b.n_slots);
+            b.slots2 = lend_base + size_t(b.moe) * m * kSlotBytes;
+            used += b.n_lend;
+        }
+        if (used) std::fprintf(stderr, "strata-mistral5: %d more expert slots in the prompt buffers while writing\n", used);
+    }
+    void lend_start() {
+        if (lend_st) return;
+        lend_q.clear();
+        for (int bi = 0; bi < int(B.size()); ++bi) {
+            Block& b = B[bi];
+            if (!b.n_lend) continue;
+            std::vector<int> off;
+            for (int e = 0; e < kE; ++e) if (b.slot_h[e] < 0) off.push_back(e);
+            const int k = std::min<int>(b.n_lend, int(off.size()));
+            std::partial_sort(off.begin(), off.begin() + k, off.end(), [&](int x, int y) { return heat[b.moe][x] > heat[b.moe][y]; });
+            for (int j = 0; j < k; ++j) {
+                CK(hipMemcpyAsync(slot_ptr(b, b.n_slots + j), arena + (size_t(b.moe) * kE + off[j]) * kSlotBytes, kSlotBytes, hipMemcpyHostToDevice, sc));
+                lend_q.push_back({bi, off[j], b.n_slots + j});
+            }
+        }
+        if (lend_q.empty()) return;
+        CK(hipEventRecord(ev_lend, sc));
+        lend_st = 1;
+    }
+    void lend_poll() {
+        if (lend_st != 1) return;
+        if (hipEventQuery(ev_lend) != hipSuccess) { (void) hipGetLastError(); return; }
+        std::vector<char> touched(B.size(), 0);
+        for (const auto& q : lend_q) {
+            Block& b = B[q[0]];
+            if (b.slot_h[q[1]] >= 0) continue;   // (moved to the card another way meanwhile)
+            b.slot_h[q[1]] = q[2];
+            touched[q[0]] = 1;
+        }
+        for (size_t bi = 0; bi < B.size(); ++bi) if (touched[bi]) push_slots(B[bi]);
+        lend_st = 2;
+    }
+    void reclaim() {
+        swap_poll(true);
+        if (!lend_st) return;
+        CK(hipStreamSynchronize(sc));
+        CK(hipStreamSynchronize(sm));
+        for (Block& b : B) {
+            if (!b.n_lend) continue;
+            bool ch = false;
+            for (int e = 0; e < kE; ++e) if (b.slot_h[e] >= b.n_slots) { b.slot_h[e] = -1; ch = true; }
+            if (ch) push_slots(b);
+        }
+        lend_st = 0;
+    }
     void pf_alloc(int tc) {
         TC = tc;
         n_stage = std::getenv("M5_STAGE") ? std::max(8, std::atoi(std::getenv("M5_STAGE"))) : 64;
@@ -1261,14 +1623,24 @@ struct Model {
         auto f = [&](float*& p, size_t n) { CK(hipMalloc(&p, n * 4)); };
         auto h = [&](uint16_t*& p, size_t n) { CK(hipMalloc(&p, n * 2)); };
         auto i = [&](int*& p, size_t n) { CK(hipMalloc(&p, n * 4)); };
-        f(pS, size_t(TC) * 3 * kD); f(px, size_t(TC) * kD); f(pxsc, size_t(TC) * kD); f(pproj, size_t(TC) * kProj); f(pdb, size_t(TC) * kDB);
-        f(py, size_t(TC) * kAq); f(pupd, size_t(TC) * kD); f(pupd2, size_t(TC) * kD); f(pqkv, size_t(TC) * kQkv); f(patt, size_t(TC) * kAq);
-        f(phid, size_t(TC) * kFfDense); f(plat, size_t(TC) * kLat); f(platy, size_t(TC) * kLat); f(prl, size_t(TC) * kE); f(pwts, R);
+        // the biggest scratch buffers share one area (only a prompt piece uses them: lent to experts while writing)
+        std::vector<std::pair<void**, size_t>> lendable;
+        auto L = [&](auto*& p, size_t bytes) { lendable.emplace_back((void**) &p, (bytes + 255) & ~size_t(255)); };
+        L(pS, size_t(TC) * 3 * kD * 4); L(pproj, size_t(TC) * kProj * 4); L(pdb, size_t(TC) * kDB * 4); L(py, size_t(TC) * kAq * 4);
+        L(pqkv, size_t(TC) * kQkv * 4); L(patt, size_t(TC) * kAq * 4); L(phid, size_t(TC) * kFfDense * 4); L(pYd, R * kLat * 4);
+        L(pxh, size_t(TC) * kFfDense * 2); L(pxh2, R * kFfE * 2); L(stage, size_t(2) * n_stage * kSlotBytes);
+        lend_bytes = 0;
+        for (const auto& l : lendable) lend_bytes += l.second;
+        CK(hipMalloc(&lend_base, lend_bytes));
+        for (size_t off = 0; const auto& l : lendable) { *l.first = lend_base + off; off += l.second; }
+        CK(hipEventCreateWithFlags(&ev_lend, hipEventDisableTiming));
+        f(px, size_t(TC) * kD); f(pxsc, size_t(TC) * kD); f(pupd, size_t(TC) * kD); f(pupd2, size_t(TC) * kD);
+        f(plat, size_t(TC) * kLat); f(platy, size_t(TC) * kLat); f(prl, size_t(TC) * kE); f(pwts, R);
         // (without M5_PF_LO only the router's product reads a lo half: K = kD; the experts' fp32 up result is not kept)
         const bool lo = pf_lo();
         if (lo) f(pYu, R * kFfE);
-        f(pYd, R * kLat); f(pxs, TC); f(pxs2, R);
-        h(pxh, size_t(TC) * kFfDense); h(pxl, size_t(TC) * (lo ? kFfDense : kD)); h(pxh2, R * kFfE);
+        f(pxs, TC); f(pxs2, R);
+        h(pxl, size_t(TC) * (lo ? kFfDense : kD));
         if (lo) h(pxl2, R * kFfE);
         i(pids, TC); i(pidx, R); i(pslot, R); i(psrc, R); i(ptiles, size_t(max_passes) * max_tiles);
         CK(hipMalloc(&pWp, size_t(max_passes) * kE * sizeof(void*)));
@@ -1278,7 +1650,6 @@ struct Model {
             f(pixs, size_t(ix_group) * max_ctx);
             i(pixl, size_t(TC) * kTopKeys); i(pixn, TC);
         }
-        CK(hipMalloc(&stage, size_t(2) * n_stage * kSlotBytes));
         CK(hipHostMalloc(&hidx, R * 4, 0)); CK(hipHostMalloc(&hslot, R * 4, 0)); CK(hipHostMalloc(&hsrc, R * 4, 0));
         CK(hipHostMalloc(&htiles, size_t(max_passes) * max_tiles * 4, 0)); CK(hipHostMalloc(&hpos, 8, 0));
         CK(hipHostMalloc(&hWp, size_t(max_passes) * kE * sizeof(void*), 0));
@@ -1345,7 +1716,7 @@ struct Model {
             const int half = pi == 0 ? 0 : int((n_staged_passes + pi - 1) & 1);
             int j = 0, nt = 0;
             for (int e : passes[pi]) {
-                if (b.slot_h[e] >= 0) { W[e] = b.slots + size_t(b.slot_h[e]) * kSlotBytes; ++pf_card; }
+                if (b.slot_h[e] >= 0) { W[e] = slot_ptr(b, b.slot_h[e]); ++pf_card; }
                 else { W[e] = stage + (size_t(half) * n_stage + j++) * kSlotBytes; ++pf_staged; }
                 for (int o = 0; o < cnt[e]; o += 64) { tl[3 * nt] = e; tl[3 * nt + 1] = start[e] + o; tl[3 * nt + 2] = std::min(64, cnt[e] - o); ++nt; }
             }
@@ -1394,7 +1765,7 @@ struct Model {
                     const int c = coldest(b);
                     if (c < 0 || !worth(b, e, c)) break;
                     const int sl = b.slot_h[c];
-                    CK(hipMemcpyAsync(b.slots + size_t(sl) * kSlotBytes, W[e], kSlotBytes, hipMemcpyDeviceToDevice, sm));
+                    CK(hipMemcpyAsync(slot_ptr(b, sl), W[e], kSlotBytes, hipMemcpyDeviceToDevice, sm));
                     b.slot_h[e] = sl;
                     b.slot_h[c] = -1;
                     ++promoted; ++n_swaps; moved = true;
@@ -1479,6 +1850,7 @@ struct Model {
     // row_logits(t): every row's logits (one at a time in logits) when given.
     void prefill_chunk(const int* toks, int T, const std::function<void(int)>& row_logits = nullptr) {
         if (pos + T > max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
+        reclaim();
         CK(hipMemcpyAsync(pids, toks, size_t(T) * 4, hipMemcpyHostToDevice, sm));
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
         if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
