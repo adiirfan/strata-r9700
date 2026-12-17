@@ -55,6 +55,67 @@ __global__ void __launch_bounds__(256) k_split16(const float* x, const float* nw
     if (threadIdx.x == 0) xs[t] = ldexpf(1.f, e - 14);
 }
 
+// the prompt path's k_write and the next k_read in one block of 1024 per token (u null: the read alone), with k_split16's
+// hi half of the read's output made on the way (out when split is 1, out2 when 2; none when 0): the same numbers as the
+// three kernels, one trip through S
+__global__ void __launch_bounds__(1024) k_write_read_pf(float* S, const float* u, const float* u2, const float* wr, const float* ret,
+                                                        const float* f, const float* nw, float* out, const float* f2,
+                                                        const float* nw2, float* out2, int split, uint16_t* xh, float* xs) {
+    __shared__ float red[32];
+    const size_t t = blockIdx.x;
+    S += t * 3 * kD;
+    float s0[3], s1[3], s2[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        float a = S[i], b = S[kD + i], c = S[2 * kD + i];
+        if (u) {
+            const float v = u[t * kD + i] + (u2 ? u2[t * kD + i] : 0.f);
+            a = a * ret[0] + wr[0] * v;
+            b = b * ret[1] + wr[1] * v;
+            c = c * ret[2] + wr[2] * v;
+            S[i] = a; S[kD + i] = b; S[2 * kD + i] = c;
+        }
+        s0[j] = a; s1[j] = b; s2[j] = c;
+    }
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const float* ff = pass ? f2 : f;
+        if (!ff) break;
+        const float* w = pass ? nw2 : nw;
+        float* o = (pass ? out2 : out) + t * kD;
+        float x[3], ss = 0;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            x[j] = ff[0] * s0[j] + ff[1] * s1[j] + ff[2] * s2[j];
+            ss += x[j] * x[j];
+        }
+        const float r = rsqrtf(block_sum(ss, red) / kD + kEps);
+        float mx = 0;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int i = threadIdx.x + j * 1024;
+            x[j] = x[j] * r * w[i];
+            o[i] = x[j];
+            mx = fmaxf(mx, fabsf(x[j]));
+        }
+        __syncthreads();   // (red is used again)
+        if (split == pass + 1) {
+            mx = warp_max(mx);
+            if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+            __syncthreads();
+            float m = 0;
+            for (int k = 0; k < 32; ++k) m = fmaxf(m, red[k]);
+            const int e = m > 0.f ? ilogbf(m) : 0;
+            const float up = ldexpf(1.f, 14 - e);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) xh[t * kD + threadIdx.x + j * 1024] = __half_as_ushort(__float2half(x[j] * up));
+            if (threadIdx.x == 0) xs[t] = ldexpf(1.f, e - 14);
+            __syncthreads();
+        }
+    }
+}
+
 __device__ __forceinline__ pf_v8h q8_a8(W8 W, int row, int k) {
     const int K = W.K;
     const uint2 q = *(const uint2*) (W.q + size_t(row) * K + k);
@@ -891,6 +952,121 @@ _Pragma("unroll") \
     *(float4*) (st + 4) = make_float4(S[4], S[5], S[6], S[7]);
 }
 #undef M5_SEQ_FETCH
+// k_gdp_seq with RPT state rows a thread (block (h, g): rows g 16 RPT ..), so each W / Q~ / K~ value read from LDS
+// serves RPT rows: the same sums row by row, a fraction of the LDS reads (kDv / (16 RPT) blocks a head)
+template <int RPT>
+__global__ void __launch_bounds__(256) k_gdp_seq2(const float* prep, int nc, int tb, int T, const float* proj, float* state, float* y) {
+    constexpr int RC = 16 * RPT, NPU = (kCs * RC + 255) / 256;
+    const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x, rg = t >> 4, ln = t & 15, kk = ln * 8;
+    const int row0 = g * RC + rg * RPT;   // (this thread's first row of the head's kDv)
+    constexpr int NWKQ = (kPrU - kPrW) / 4;
+    __shared__ __align__(16) float sWKQ[kPrU - kPrW];
+    __shared__ float sU[kCs][RC], sP[kCt * kCs], sG;
+    float S[RPT][8];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) {
+        const float* st = state + (size_t(h) * kDv + row0 + j) * kDk + kk;
+        const float4 a = *(const float4*) st, b = *(const float4*) (st + 4);
+        S[j][0] = a.x; S[j][1] = a.y; S[j][2] = a.z; S[j][3] = a.w; S[j][4] = b.x; S[j][5] = b.y; S[j][6] = b.z; S[j][7] = b.w;
+    }
+    static_assert(NWKQ == 7 * 256, "W, K~, Q~ in seven float4 rounds");
+    float4 pf0, pf1, pf2, pf3, pf4, pf5, pf6;
+    float pu[NPU], pp = 0, pg = 0, zz[RPT];
+#pragma unroll
+    for (int q = 0; q < NPU; ++q) pu[q] = 0;
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) zz[j] = 0;
+#define M5_SEQ2_FETCH(cn) do { const int c_ = (cn); \
+        const float* o = prep + (size_t(c_) * kNh + h) * kPrF; \
+        pf0 = *(const float4*) (o + kPrW + 4 * t); pf1 = *(const float4*) (o + kPrW + 4 * (t + 256)); \
+        pf2 = *(const float4*) (o + kPrW + 4 * (t + 512)); pf3 = *(const float4*) (o + kPrW + 4 * (t + 768)); \
+        pf4 = *(const float4*) (o + kPrW + 4 * (t + 1024)); pf5 = *(const float4*) (o + kPrW + 4 * (t + 1280)); \
+        pf6 = *(const float4*) (o + kPrW + 4 * (t + 1536)); \
+_Pragma("unroll") \
+        for (int q = 0; q < NPU; ++q) { const int e = t + 256 * q; if (e < kCs * RC) pu[q] = o[kPrU + (e / RC) * kDv + g * RC + e % RC]; } \
+        if (t < kCt * kCs) pp = o[kPrP + t]; \
+        if (t == 0) pg = o[kPrG]; \
+        const int tok = tb + c_ * kCt + ln; \
+        if (ln < kCt && tok < T) { \
+_Pragma("unroll") \
+            for (int j = 0; j < RPT; ++j) zz[j] = proj[size_t(tok) * kProj + kConvC + h * kDv + row0 + j]; \
+        } \
+    } while (0)
+    M5_SEQ2_FETCH(0);
+    for (int c = 0; c < nc; ++c) {
+        *(float4*) &sWKQ[4 * t] = pf0; *(float4*) &sWKQ[4 * (t + 256)] = pf1; *(float4*) &sWKQ[4 * (t + 512)] = pf2;
+        *(float4*) &sWKQ[4 * (t + 768)] = pf3; *(float4*) &sWKQ[4 * (t + 1024)] = pf4; *(float4*) &sWKQ[4 * (t + 1280)] = pf5;
+        *(float4*) &sWKQ[4 * (t + 1536)] = pf6;
+#pragma unroll
+        for (int q = 0; q < NPU; ++q) { const int e = t + 256 * q; if (e < kCs * RC) sU[e / RC][e % RC] = pu[q]; }
+        if (t < kCt * kCs) sP[t] = pp;
+        if (t == 0) sG = pg;
+        float zc[RPT];
+#pragma unroll
+        for (int j = 0; j < RPT; ++j) zc[j] = zz[j];
+        pf_sync();
+        if (c + 1 < nc) M5_SEQ2_FETCH(c + 1);
+        const float* W = sWKQ + (kPrW - kPrW);
+        const float* K = sWKQ + (kPrK - kPrW);
+        const float* Q = sWKQ + (kPrQ - kPrW);
+        float u[RPT][kCs], oS[RPT][kCt];
+#pragma unroll
+        for (int r = 0; r < kCs; ++r) {
+            const float4 a = *(const float4*) (W + r * kDk + kk), b = *(const float4*) (W + r * kDk + kk + 4);
+#pragma unroll
+            for (int j = 0; j < RPT; ++j) {
+                const float* Sj = S[j];
+                const float d = a.x * Sj[0] + a.y * Sj[1] + a.z * Sj[2] + a.w * Sj[3] + b.x * Sj[4] + b.y * Sj[5] + b.z * Sj[6] + b.w * Sj[7];
+                u[j][r] = sU[r][rg * RPT + j] - rsum16(d);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kCt; ++i) {
+            const float4 a = *(const float4*) (Q + i * kDk + kk), b = *(const float4*) (Q + i * kDk + kk + 4);
+#pragma unroll
+            for (int j = 0; j < RPT; ++j) {
+                const float* Sj = S[j];
+                oS[j][i] = rsum16(a.x * Sj[0] + a.y * Sj[1] + a.z * Sj[2] + a.w * Sj[3] + b.x * Sj[4] + b.y * Sj[5] + b.z * Sj[6] + b.w * Sj[7]);
+            }
+        }
+        const int tok = tb + c * kCt + ln;
+        if (ln < kCt && tok < T) {
+#pragma unroll
+            for (int j = 0; j < RPT; ++j) {
+                float o = 0;
+#pragma unroll
+                for (int i = 0; i < kCt; ++i) o += i == ln ? oS[j][i] : 0.f;
+#pragma unroll
+                for (int r = 0; r < kCs; ++r) o += sP[ln * kCs + r] * u[j][r];
+                y[size_t(tok) * kZd + h * kDv + row0 + j] = __fdividef(o * zc[j], 1.f + __expf(-zc[j]));
+            }
+        }
+        const float gl = sG;
+#pragma unroll
+        for (int j = 0; j < RPT; ++j)
+#pragma unroll
+            for (int q = 0; q < 8; ++q) S[j][q] *= gl;
+#pragma unroll
+        for (int r = 0; r < kCs; ++r) {
+            const float4 a = *(const float4*) (K + r * kDk + kk), b = *(const float4*) (K + r * kDk + kk + 4);
+#pragma unroll
+            for (int j = 0; j < RPT; ++j) {
+                S[j][0] += u[j][r] * a.x; S[j][1] += u[j][r] * a.y; S[j][2] += u[j][r] * a.z; S[j][3] += u[j][r] * a.w;
+                S[j][4] += u[j][r] * b.x; S[j][5] += u[j][r] * b.y; S[j][6] += u[j][r] * b.z; S[j][7] += u[j][r] * b.w;
+            }
+        }
+        pf_sync();
+    }
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) {
+        float* st = state + (size_t(h) * kDv + row0 + j) * kDk + kk;
+        *(float4*) st = make_float4(S[j][0], S[j][1], S[j][2], S[j][3]);
+        *(float4*) (st + 4) = make_float4(S[j][4], S[j][5], S[j][6], S[j][7]);
+    }
+}
+#undef M5_SEQ2_FETCH
+// (M5_GDP_RPT: state rows a thread in the walk, 1, 2 or 4; default 4. 1 is the first kernel)
+inline int gdp_rpt() { static const int r = std::getenv("M5_GDP_RPT") ? std::atoi(std::getenv("M5_GDP_RPT")) : 4; return r; }
 // the delta product of a chunk of T tokens: prep (pbuf: room for pmax chunk x head blocks of kPrF) and seq by groups
 inline void gdp_two_part(hipStream_t sm, const float* proj, const float* db, int T, const float* convw, float* convs,
                          const float* A_log, const float* dt_bias, float* state, float* y, float* pbuf, int pmax_chunks) {
@@ -898,7 +1074,9 @@ inline void gdp_two_part(hipStream_t sm, const float* proj, const float* db, int
     for (int c0 = 0; c0 < nct; c0 += pmax_chunks) {
         const int nc = std::min(pmax_chunks, nct - c0), tb = c0 * kCt;
         k_gdp_prep<<<dim3(nc, kNh), 256, 0, sm>>>(proj, db, tb, T, convw, convs, A_log, dt_bias, pbuf);
-        k_gdp_seq<<<dim3(kNh, kGc), 256, 0, sm>>>(pbuf, nc, tb, T, proj, state, y);
+        if (gdp_rpt() == 4) k_gdp_seq2<4><<<dim3(kNh, kDv / 64), 256, 0, sm>>>(pbuf, nc, tb, T, proj, state, y);
+        else if (gdp_rpt() == 2) k_gdp_seq2<2><<<dim3(kNh, kDv / 32), 256, 0, sm>>>(pbuf, nc, tb, T, proj, state, y);
+        else k_gdp_seq<<<dim3(kNh, kGc), 256, 0, sm>>>(pbuf, nc, tb, T, proj, state, y);
     }
     k_gdp_conv_state<<<(kConvC + 255) / 256, 256, 0, sm>>>(proj, T, convs);
 }

@@ -1658,10 +1658,33 @@ struct Model {
         CK(hipHostMalloc(&hWp, size_t(max_passes) * kE * sizeof(void*), 0));
     }
     // M5_PF_LO=1: every prompt-path product with the inputs' second fp16 half (near fp32); by default only the router's
+    // pxh (and pxl when split_lo) hold the split of split_in (K split_K values a row), so a product of the same input skips it
+    const float* split_in = nullptr;
+    int split_K = 0;
+    bool split_lo = false;
+    // the stream update still to make (u null: none): made by the next pf_read, in the same kernel
+    struct { const float *u = nullptr, *u2 = nullptr, *wr = nullptr, *ret = nullptr; } pw;
+    // the pending update, then a read (and a second one when f2) into out / out2; split 1 / 2: pxh and pxs made for out / out2
+    // on the way. M5_PF_SPLIT_RW=1: the separate kernels.
+    void pf_read(int T, const float* f, const float* nw, float* out, const float* f2, const float* nw2, float* out2, int split) {
+        static const bool apart = std::getenv("M5_PF_SPLIT_RW") != nullptr;
+        if (apart) {
+            if (pw.u) k_write<<<dim3(kD / 256, T), 256, 0, sm>>>(pS, pw.u, pw.u2, pw.wr, pw.ret);
+            k_read<<<T, 1024, 0, sm>>>(pS, f, nw, out, f2, nw2, out2);
+            split_in = nullptr;
+        } else {
+            k_write_read_pf<<<T, 1024, 0, sm>>>(pS, pw.u, pw.u2, pw.wr, pw.ret, f, nw, out, f2, nw2, out2, split, pxh, pxs);
+            split_in = split == 1 ? out : split == 2 ? out2 : nullptr; split_K = kD; split_lo = false;
+        }
+        pw.u = nullptr;
+    }
     static bool pf_lo() { static const bool on = std::getenv("M5_PF_LO") && std::atoi(std::getenv("M5_PF_LO")); return on; }
     template <class WT>
     void gemm(const WT& W, const float* in, const float* nw, int T, float* out, int ldy, int add = 0, int act = 0, bool lo = pf_lo()) {
-        k_split16<<<T, 256, 0, sm>>>(in, nw, W.K, pxh, lo ? pxl : nullptr, pxs);
+        if (!(in == split_in && !nw && W.K == split_K && (split_lo || !lo))) {
+            k_split16<<<T, 256, 0, sm>>>(in, nw, W.K, pxh, lo ? pxl : nullptr, pxs);
+            split_in = nw ? nullptr : in; split_K = W.K; split_lo = lo;
+        }
         // (Q8_0 weights, no lo half, more than 64 tokens: 128 tokens a block, the cheaper unpacking and the weights loaded a
         // step ahead; M5_GEMM_OLD=1: off)
         static const bool g_old = std::getenv("M5_GEMM_OLD") != nullptr;
@@ -1776,6 +1799,7 @@ struct Model {
         k_pf_topk<<<(T + 7) / 8, 256, 0, sm>>>(prl, b.rbias, T, pidx, pwts);
         CK(hipMemcpyAsync(hidx, pidx, size_t(T) * kTop * 4, hipMemcpyDeviceToHost, sm));
         k_split16<<<T, 256, 0, sm>>>(plat, nullptr, kLat, pxh, pf_lo() ? pxl : nullptr, pxs);
+        split_in = nullptr;
         CK(hipStreamSynchronize(sm));
         mark("moe route");
         // the experts used, card ones first, then the others in batches of n_stage: one pass each
@@ -1878,7 +1902,10 @@ struct Model {
                 k_split16<<<rn, 256, 0, sm>>>(pYu + size_t(r0) * kFfE, nullptr, kFfE, pxh2 + size_t(r0) * kFfE, pxl2 + size_t(r0) * kFfE, pxs2 + r0);
                 k_gemm_mx_grp<false, true><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh2, pxl2, pxs2, nullptr, ptiles + pi * max_tiles, pYd);
             } else {   // (the up product writes fp16 straight into pxh2: no fp32 copy, no split)
-                k_gemm_mx_grp<true, false><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh, nullptr, pxs, psrc, ptiles + pi * max_tiles, pxh2);
+                // (the up half with the weights loaded a step ahead; M5_MX_OLD=1: the plain kernel)
+                static const bool mx_old = std::getenv("M5_MX_OLD") != nullptr;
+                if (mx_old) k_gemm_mx_grp<true, false><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh, nullptr, pxs, psrc, ptiles + pi * max_tiles, pxh2);
+                else k_gemm_mx_grp_p<true, 4><<<dim3(kFfE / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh, pxs, psrc, ptiles + pi * max_tiles, pxh2);
                 k_gemm_mx_grp<false, false><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh2, nullptr, nullptr, nullptr, ptiles + pi * max_tiles, pYd);
             }
             // the hottest of this pass's staged experts move into the coldest card slots (after the products that read them)
@@ -1919,7 +1946,7 @@ struct Model {
     void pf_block(Block& b, int T, int p0) {
         const bool moe = b.ffn == 'E';
         mark("other");
-        k_read<<<T, 1024, 0, sm>>>(pS, b.fac, b.attn_norm, px, moe ? b.fac + 9 : nullptr, b.sc_norm, pxsc);
+        pf_read(T, b.fac, b.attn_norm, px, moe ? b.fac + 9 : nullptr, b.sc_norm, pxsc, moe ? 2 : 1);
         mark("read/write");
         if (moe) pf_moe(b, T);
         if (b.mixer == 'M') {
@@ -1944,9 +1971,9 @@ struct Model {
                 k_ix_key<<<T, kIxD, 0, sm>>>(pixk, b.ix_kn_w, b.ix_kn_b, b.KI, nullptr, p0);
             }
             if (sparse) {
+                gemm(b.ix_wp16, px, nullptr, T, pixw, kIxH);   // (before the other input's split)
                 k_ln<<<T, 256, 0, sm>>>(px, b.ix_qn_w, b.ix_qn_b, kD, pixx);
                 gemm(b.ix_wq16, pixx, nullptr, T, pixq, kIxH * kIxD);
-                gemm(b.ix_wp16, px, nullptr, T, pixw, kIxH);
                 for (int t0 = 0; t0 < T; t0 += ix_group) {
                     const int g = std::min(ix_group, T - t0), nmax = p0 + t0 + g;
                     k_ix_score<<<dim3((nmax + 255) / 256, g), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH, b.KI, nullptr,
@@ -1969,14 +1996,14 @@ struct Model {
             gemm(b.att_out, patt, nullptr, T, pupd, kD);
             mark("att out");
         }
-        k_write<<<dim3(kD / 256, T), 256, 0, sm>>>(pS, pupd, nullptr, b.fac + 3, b.fac + 6);
+        pw = {pupd, nullptr, b.fac + 3, b.fac + 6};
         if (!b.ffn) return;
-        k_read<<<T, 1024, 0, sm>>>(pS, b.fac + 12, b.ffn_norm, px, nullptr, nullptr, nullptr);
+        pf_read(T, b.fac + 12, b.ffn_norm, px, nullptr, nullptr, nullptr, 1);
         mark("read/write");
         gemm(b.up, px, nullptr, T, phid, b.up.rows, 0, 1);
         gemm(b.down, phid, nullptr, T, pupd, kD);
         mark(moe ? "shared expert" : "dense ffn");
-        k_write<<<dim3(kD / 256, T), 256, 0, sm>>>(pS, pupd, moe ? pupd2 : nullptr, b.fac + 15, b.fac + 18);
+        pw = {pupd, moe ? pupd2 : nullptr, b.fac + 15, b.fac + 18};
         mark("read/write");
     }
     // T tokens at positions pos .. pos + T - 1; the last one's logits and next token as a writing step leaves them.
@@ -1985,6 +2012,7 @@ struct Model {
         if (pos + T > max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
         reclaim();
         ring_begin(T);
+        split_in = nullptr; pw.u = nullptr;
         CK(hipMemcpyAsync(pids, toks, size_t(T) * 4, hipMemcpyHostToDevice, sm));
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
         if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
@@ -1992,7 +2020,7 @@ struct Model {
         for (Block& b : B) pf_block(b, T, pos);
         mark("other");
         heat_tick(T);
-        k_read<<<T, 1024, 0, sm>>>(pS, readout, out_norm, px, nullptr, nullptr, nullptr);
+        pf_read(T, readout, out_norm, px, nullptr, nullptr, nullptr, 0);
         if (row_logits) {
             constexpr int G = 256;   // (every row's logits, a group of rows at a time)
             if (!plog_all) CK(hipMalloc(&plog_all, size_t(G) * vocab * 4));
