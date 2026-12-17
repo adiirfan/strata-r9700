@@ -1163,6 +1163,7 @@ struct Model {
         pf_alloc(chunk());
         load_experts();
         lend_setup();
+        ring_setup();
         reset();
     }
 
@@ -1542,6 +1543,7 @@ struct Model {
     int *pids, *pidx, *pslot, *psrc, *ptiles;
     float *pixk = nullptr, *pixx = nullptr, *pixq = nullptr, *pixw = nullptr, *pixs = nullptr;
     int *pixl = nullptr, *pixn = nullptr, ix_group = 0;
+    uint32_t* pmask = nullptr;
     const uint8_t** pWp;
     uint8_t* stage = nullptr;
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
@@ -1649,6 +1651,7 @@ struct Model {
             f(pixk, size_t(TC) * kIxD); f(pixx, size_t(TC) * kD); f(pixq, size_t(TC) * kIxH * kIxD); f(pixw, size_t(TC) * kIxH);
             f(pixs, size_t(ix_group) * max_ctx);
             i(pixl, size_t(TC) * kTopKeys); i(pixn, TC);
+            CK(hipMalloc(&pmask, size_t(TC) * ((max_ctx + 31) / 32) * 4));   // (the choices as bits, for k_pf_att_blk)
         }
         CK(hipHostMalloc(&hidx, R * 4, 0)); CK(hipHostMalloc(&hslot, R * 4, 0)); CK(hipHostMalloc(&hsrc, R * 4, 0));
         CK(hipHostMalloc(&htiles, size_t(max_passes) * max_tiles * 4, 0)); CK(hipHostMalloc(&hpos, 8, 0));
@@ -1659,6 +1662,14 @@ struct Model {
     template <class WT>
     void gemm(const WT& W, const float* in, const float* nw, int T, float* out, int ldy, int add = 0, int act = 0, bool lo = pf_lo()) {
         k_split16<<<T, 256, 0, sm>>>(in, nw, W.K, pxh, lo ? pxl : nullptr, pxs);
+        // (Q8_0 weights, no lo half, more than 64 tokens: 128 tokens a block, the cheaper unpacking and the weights loaded a
+        // step ahead; M5_GEMM_OLD=1: off)
+        static const bool g_old = std::getenv("M5_GEMM_OLD") != nullptr;
+        if constexpr (std::is_same_v<WT, W8>)
+            if (!lo && !g_old && T > 64 && W.K % 64 == 0) {
+                k_gemm8p<8><<<dim3((W.rows + 255) / 256, (T + 127) / 128), 256, 0, sm>>>(W, pxh, pxs, T, out, ldy, add, act);
+                return;
+            }
         const dim3 grid((W.rows + 255) / 256, (T + 63) / 64);
         if (lo) k_gemm8<WT, true><<<grid, 256, 0, sm>>>(W, pxh, pxl, pxs, T, out, ldy, add, act);
         else k_gemm8<WT, false><<<grid, 256, 0, sm>>>(W, pxh, pxl, pxs, T, out, ldy, add, act);
@@ -1666,6 +1677,99 @@ struct Model {
     size_t pf_card = 0, pf_staged = 0;
     // the chunk's routed experts (the router reads the shortcut pxsc): the latent sum per token into platy, then the
     // normed, up-projected result into pupd2
+    // ---- the prompt path's ring (pieces of M5_RING_MIN tokens or more, default 1024): every off-card expert of every MoE
+    // layer is copied, in layer order, into a ring of M5_RING slots (default 320) on the copy streams, as far ahead of the
+    // maths as the ring allows; a pass waits only for its own copies and frees its slots when done. (A big piece uses
+    // nearly every expert, so copying them all costs little, and the copies run behind all the other work.) M5_RING=0: off
+    uint8_t* ring = nullptr;
+    int ring_n = 0;
+    bool ring_chunk = false;                          // this piece uses the ring
+    std::vector<std::array<int, 2>> rq;               // the piece's copy order: (moe block, expert)
+    std::vector<int> rl0, rl1;                        // each MoE block's items [rl0, rl1)
+    long long r_issued = 0, r_freed_upto = 0, r_waited_upto = 0;
+    struct REv { long long upto; hipEvent_t ev[2]; };
+    std::vector<REv> r_copied, r_free;                // copies done up to; passes done (slots free) up to
+    size_t r_copied_used = 0, r_free_used = 0;
+    std::vector<hipEvent_t> r_pool;
+    size_t r_pool_next = 0;
+    hipEvent_t r_event() {
+        if (r_pool_next == r_pool.size()) { hipEvent_t e; CK(hipEventCreateWithFlags(&e, hipEventDisableTiming)); r_pool.push_back(e); }
+        return r_pool[r_pool_next++];
+    }
+    static int ring_streams() { static const int n = std::clamp(std::getenv("M5_COPY_STREAMS") ? std::atoi(std::getenv("M5_COPY_STREAMS")) : 2, 1, 2); return n; }
+    void ring_setup() {
+        int want = std::getenv("M5_RING") ? std::atoi(std::getenv("M5_RING")) : 320;
+        if (want <= 0) return;
+        size_t fr = 0, tot = 0;
+        CK(hipMemGetInfo(&fr, &tot));
+        const double keep = 1.2e9;   // (left free after the ring)
+        want = std::min<int>(want, int(std::max(0.0, (double(fr) - keep) / double(kSlotBytes))));
+        if (want < 2 * n_stage) { std::fprintf(stderr, "strata-mistral5: no room for the prompt ring\n"); return; }
+        CK(hipMalloc(&ring, size_t(want) * kSlotBytes));
+        ring_n = want;
+        std::fprintf(stderr, "strata-mistral5: prompt ring of %d expert slots (%.2f GB)\n", ring_n, ring_n * double(kSlotBytes) / 1e9);
+    }
+    void ring_begin(int T) {
+        static const int rmin = std::getenv("M5_RING_MIN") ? std::atoi(std::getenv("M5_RING_MIN")) : 1024;
+        ring_chunk = ring_n > 0 && T >= rmin;
+        if (!ring_chunk) return;
+        rq.clear(); rl0.assign(n_moe, 0); rl1.assign(n_moe, 0);
+        for (const Block& b : B) {
+            if (b.ffn != 'E') continue;
+            rl0[b.moe] = int(rq.size());
+            for (int e = 0; e < kE; ++e) if (b.slot_h[e] < 0) rq.push_back({b.moe, e});
+            rl1[b.moe] = int(rq.size());
+        }
+        r_issued = r_freed_upto = r_waited_upto = 0;
+        r_copied.clear(); r_free.clear(); r_copied_used = r_free_used = 0; r_pool_next = 0;
+        ring_issue();
+    }
+    // queue the copies the ring has room for: item g goes to slot g % ring_n once the pass that read item g - ring_n is done
+    void ring_issue() {
+        const int ncs = ring_streams();
+        hipStream_t css[2] = {sc, sc2};
+        const long long n = (long long) rq.size();
+        long long g = r_issued;
+        while (g < n && g - ring_n < r_freed_upto) {
+            if (g >= ring_n && g - ring_n >= r_waited_upto) {   // (wait for the pass that frees this slot)
+                while (r_free_used < r_free.size() && r_free[r_free_used].upto <= g - ring_n) ++r_free_used;
+                const REv& f = r_free[r_free_used];
+                for (int q = 0; q < ncs; ++q) CK(hipStreamWaitEvent(css[q], f.ev[0], 0));
+                r_waited_upto = f.upto;
+            }
+            const auto& it = rq[size_t(g)];
+            CK(hipMemcpyAsync(ring + size_t(g % ring_n) * kSlotBytes, arena + (size_t(it[0]) * kE + it[1]) * kSlotBytes, kSlotBytes,
+                              hipMemcpyHostToDevice, css[g % ncs]));
+            ++g;
+            const bool layer_end = g == n || rq[size_t(g)][0] != it[0];
+            if (g % 16 == 0 || layer_end) {   // (a mark every 16 copies and at each layer's end)
+                REv c{g, {nullptr, nullptr}};
+                for (int q = 0; q < ncs; ++q) { c.ev[q] = r_event(); CK(hipEventRecord(c.ev[q], css[q])); }
+                r_copied.push_back(c);
+            }
+        }
+        if (g > r_issued && (r_copied.empty() || r_copied.back().upto < g)) {   // (and where the queueing stops)
+            REv c{g, {nullptr, nullptr}};
+            for (int q = 0; q < ncs; ++q) { c.ev[q] = r_event(); CK(hipEventRecord(c.ev[q], css[q])); }
+            r_copied.push_back(c);
+        }
+        r_issued = g;
+    }
+    // the main stream waits for the copies of items before g
+    void ring_wait_copied(long long g) {
+        while (r_copied_used < r_copied.size() && r_copied[r_copied_used].upto < g) ++r_copied_used;
+        if (r_copied_used == r_copied.size()) { std::fprintf(stderr, "strata-mistral5: ring item %lld was never copied\n", g); std::exit(1); }
+        const REv& c = r_copied[r_copied_used];
+        for (int q = 0; q < ring_streams(); ++q) CK(hipStreamWaitEvent(sm, c.ev[q], 0));
+    }
+    // the passes reading items before g are queued: their slots are free once the main stream gets past this point
+    void ring_free(long long g) {
+        REv f{g, {r_event(), nullptr}};
+        CK(hipEventRecord(f.ev[0], sm));
+        r_free.push_back(f);
+        r_freed_upto = g;
+        ring_issue();
+    }
     void pf_moe(Block& b, int T) {
         gemm(b.lat_down, pxsc, nullptr, T, plat, kLat);
         gemm(b.router16, pxsc, nullptr, T, prl, kE, 0, 0, true);   // (the choice of experts: near fp32 always)
@@ -1684,8 +1788,25 @@ struct Model {
         static const int promote_budget = std::getenv("M5_SWAPS_PROMPT") ? std::atoi(std::getenv("M5_SWAPS_PROMPT")) : 32;
         int promoted = 0;
         std::vector<std::vector<int>> passes(1);
+        std::vector<long long> pass_g1(1, 0);   // (with the ring: the items a pass reads end here)
+        std::vector<long long> ring_g(ring_chunk ? kE : 0, -1);
         int staged = n_stage;   // (the first staged expert opens pass 1: pass 0 holds only the card's)
         for (int e = 0; e < kE; ++e) if (cnt[e] && b.slot_h[e] >= 0) passes[0].push_back(e);
+        if (ring_chunk) {   // the ring's items of this layer in batches of n_stage (unused experts copied but skipped)
+            for (long long g = rl0[b.moe]; g < rl1[b.moe]; g += n_stage) {
+                passes.emplace_back();
+                const long long g1 = std::min<long long>(rl1[b.moe], g + n_stage);
+                for (long long h = g; h < g1; ++h) {
+                    const int e = rq[size_t(h)][1];
+                    if (b.slot_h[e] >= 0) { std::fprintf(stderr, "strata-mistral5: ring expert %d is on the card\n", e); std::exit(1); }
+                    ring_g[e] = h;
+                    if (cnt[e]) passes.back().push_back(e);
+                }
+                pass_g1.push_back(g1);
+            }
+            for (int e = 0; e < kE; ++e)
+                if (cnt[e] && b.slot_h[e] < 0 && ring_g[e] < 0) { std::fprintf(stderr, "strata-mistral5: expert %d is off the card and not in the ring\n", e); std::exit(1); }
+        } else
         for (int e = 0; e < kE; ++e)
             if (cnt[e] && b.slot_h[e] < 0) {
                 if (staged == n_stage) { passes.emplace_back(); staged = 0; }
@@ -1717,6 +1838,7 @@ struct Model {
             int j = 0, nt = 0;
             for (int e : passes[pi]) {
                 if (b.slot_h[e] >= 0) { W[e] = slot_ptr(b, b.slot_h[e]); ++pf_card; }
+                else if (ring_chunk) { W[e] = ring + size_t(ring_g[e] % ring_n) * kSlotBytes; ++pf_staged; }
                 else { W[e] = stage + (size_t(half) * n_stage + j++) * kSlotBytes; ++pf_staged; }
                 for (int o = 0; o < cnt[e]; o += 64) { tl[3 * nt] = e; tl[3 * nt + 1] = start[e] + o; tl[3 * nt + 2] = std::min(64, cnt[e] - o); ++nt; }
             }
@@ -1727,12 +1849,15 @@ struct Model {
         bool moved = false;
         for (size_t pi = 0; pi < passes.size(); ++pi) {
             const auto& p = passes[pi];
-            if (p.empty()) continue;
+            if (ring_chunk && pi > 0) {   // (a pass of ring items: wait for their copies; free their slots after)
+                if (!p.empty()) ring_wait_copied(pass_g1[pi]);
+            }
+            if (p.empty()) { if (ring_chunk && pi > 0) ring_free(pass_g1[pi]); continue; }
             const uint8_t** W = hWp + pi * kE;
             int half = -1;
             static const bool one_stream = std::getenv("M5_PF_ONESTREAM") != nullptr;   // (a check: copies on the main stream)
             hipStream_t cs = one_stream ? sm : sc;
-            if (pi > 0) {   // the copy stream fills this pass's staging half (once the pass that used it last is done)
+            if (pi > 0 && !ring_chunk) {   // the copy stream fills this pass's staging half (once the pass that used it last is done)
                 half = int(n_staged_passes++ & 1);
                 // (M5_COPY_STREAMS, default 2: the copies split over that many streams, each on its own copy engine)
                 static const int ncs = one_stream ? 1 : std::clamp(std::getenv("M5_COPY_STREAMS") ? std::atoi(std::getenv("M5_COPY_STREAMS")) : 2, 1, 2);
@@ -1757,7 +1882,7 @@ struct Model {
                 k_gemm_mx_grp<false, false><<<dim3(kLat / 256, nt), 256, 0, sm>>>(pWp + pi * kE, pxh2, nullptr, nullptr, nullptr, ptiles + pi * max_tiles, pYd);
             }
             // the hottest of this pass's staged experts move into the coldest card slots (after the products that read them)
-            if (half >= 0 && adapt_on() && b.n_slots) {
+            if ((half >= 0 || (ring_chunk && pi > 0)) && adapt_on() && b.n_slots) {
                 std::vector<int> st_e(p.begin(), p.end());
                 std::sort(st_e.begin(), st_e.end(), [&](int x, int y) { return heat[b.moe][x] > heat[b.moe][y]; });
                 for (int e : st_e) {
@@ -1772,6 +1897,7 @@ struct Model {
                 }
             }
             if (half >= 0) { CK(hipEventRecord(ev_free[half], sm)); half_used[half] = true; }
+            if (ring_chunk && pi > 0) ring_free(pass_g1[pi]);
         }
         if (moved) push_slots(b);
         mark("moe experts");
@@ -1830,8 +1956,15 @@ struct Model {
             }
             mark("att index");
             static const bool att_old = std::getenv("M5_PF_ATT_OLD") != nullptr;   // (a check: the earlier one-key-at-a-time kernel)
+            // (up to M5_ATT_BLK_MAX positions, default 16384: 8 queries a block over the keys in order, the choices as bits;
+            // M5_ATT_BLK_MAX=0: one query a block over its chosen keys)
+            static const int blk_max = std::getenv("M5_ATT_BLK_MAX") ? std::atoi(std::getenv("M5_ATT_BLK_MAX")) : 16384;
             if (att_old) k_pf_att<<<T, 256, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
-            else k_pf_att_mma<<<T, 64, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
+            else if (p0 + T <= blk_max && (!sparse || pmask)) {
+                const int mw = (p0 + T + 31) / 32;
+                if (sparse) k_att_mask<<<T, 256, mw * 4, sm>>>(pixl, pixn, mw, pmask);
+                k_pf_att_blk<8><<<(T + 7) / 8, 256, 0, sm>>>(pqkv, b.K, b.V, p0, T, patt, sparse ? pmask : nullptr, mw);
+            } else k_pf_att_mma<<<T, 64, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
             mark("att core");
             gemm(b.att_out, patt, nullptr, T, pupd, kD);
             mark("att out");
@@ -1851,6 +1984,7 @@ struct Model {
     void prefill_chunk(const int* toks, int T, const std::function<void(int)>& row_logits = nullptr) {
         if (pos + T > max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
         reclaim();
+        ring_begin(T);
         CK(hipMemcpyAsync(pids, toks, size_t(T) * 4, hipMemcpyHostToDevice, sm));
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
         if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
@@ -1876,6 +2010,8 @@ struct Model {
         CK(hipMemcpyAsync(state, hpos, 4, hipMemcpyHostToDevice, sm));
         k_argmax64<<<64, 1024, 0, sm>>>(logits, vocab, state, best, done2);
         CK(hipStreamSynchronize(sm));
+        if (ring_chunk && r_freed_upto != (long long) rq.size()) { std::fprintf(stderr, "strata-mistral5: the ring was not used up (%lld of %zu)\n", r_freed_upto, rq.size()); std::exit(1); }
+        ring_chunk = false;
         pos += T;
     }
     void prefill(const std::vector<int>& ids, const std::function<void(int)>& row_logits = nullptr) {

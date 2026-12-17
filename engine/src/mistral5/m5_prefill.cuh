@@ -178,6 +178,104 @@ __global__ void __launch_bounds__(256) k_gemm8(WT W, const uint16_t* __restrict_
     }
 }
 
+// (the unpacking: u = q ^ 0x80 (q + 128) under an fp16 exponent is 1024 + u exactly; minus 1152 is q exactly; then
+// times the block's scale, two values an instruction)
+// k_gemm8 for Q8_0 weights without the lo half: TB 16-token tiles a warp (8: 128 tokens a block, so each weight
+// fragment serves twice as many products), the weights unpacked with byte tricks, and the next 64 k's weights loaded
+// (raw bytes and scales, into registers) while this step computes
+template <int TB>
+__global__ void __launch_bounds__(256) k_gemm8p(W8 W, const uint16_t* __restrict__ xh, const float* __restrict__ xs, int T,
+                                                float* __restrict__ Y, int ldy, int add, int act) {
+    constexpr int TA = 2, BN = TB * 16, BK = 64, LD = BK + 8, NF = BN * BK / 8 / 256, NKK = BK / 16;
+    __shared__ __align__(16) uint16_t sx[2][BN][LD];
+    const int N = W.rows, K = W.K;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, l16 = lane & 15, g = lane >> 4;
+    const int o0 = blockIdx.x * 256 + warp * TA * 16, t0 = blockIdx.y * BN;
+    int wrow[TA];
+#pragma unroll
+    for (int a = 0; a < TA; ++a) wrow[a] = min(o0 + a * 16 + l16, N - 1);
+    uint4 rb[NF];
+    uint2 wq[NKK][TA];
+    uint16_t wd[NKK][TA];
+#define M5_G8P_FETCH(k0)                                                                                \
+    _Pragma("unroll") for (int j = 0; j < NF; ++j) {                                                   \
+        const int i = tid + j * 256, t = i >> 3, c = (i & 7) * 8;                                      \
+        rb[j] = t0 + t < T ? *(const uint4*) (xh + size_t(t0 + t) * K + (k0) + c) : make_uint4(0, 0, 0, 0); \
+    }
+#define M5_G8P_PUT(bf)                                                                                  \
+    _Pragma("unroll") for (int j = 0; j < NF; ++j) {                                                   \
+        const int i = tid + j * 256, t = i >> 3, c = (i & 7) * 8;                                      \
+        *(uint4*) &sx[bf][t][c] = rb[j];                                                               \
+    }
+#define M5_G8P_WLOAD(k0)                                                                                \
+    _Pragma("unroll") for (int kk = 0; kk < NKK; ++kk)                                                 \
+    _Pragma("unroll") for (int a = 0; a < TA; ++a) {                                                   \
+        const int k = (k0) + kk * 16 + g * 8;                                                          \
+        wq[kk][a] = *(const uint2*) (W.q + size_t(wrow[a]) * K + k);                                   \
+        wd[kk][a] = ((const uint16_t*) W.d)[size_t(wrow[a]) * (K / 32) + (k >> 5)];                    \
+    }
+    pf_v8f acc[TA][TB];
+#pragma unroll
+    for (int a = 0; a < TA; ++a)
+#pragma unroll
+        for (int b = 0; b < TB; ++b) acc[a][b] = pf_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    M5_G8P_FETCH(0)
+    M5_G8P_PUT(0)
+    M5_G8P_WLOAD(0)
+    pf_sync();
+    int buf = 0;
+    const pf_v2h off = {(_Float16) -1152.f, (_Float16) -1152.f};
+    const uint32_t c64 = 0x64646464u;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        pf_v8h fa[NKK][TA];   // (this step's weights unpacked, then the next step's loads go out)
+#pragma unroll
+        for (int kk = 0; kk < NKK; ++kk)
+#pragma unroll
+            for (int a = 0; a < TA; ++a) {
+                const _Float16 d = __builtin_bit_cast(_Float16, wd[kk][a]);
+                const pf_v2h dd = {d, d};
+                const uint32_t u0 = wq[kk][a].x ^ 0x80808080u, u1 = wq[kk][a].y ^ 0x80808080u;
+                const pf_v2h a0 = (__builtin_bit_cast(pf_v2h, perm(c64, u0, 0x07010700u)) + off) * dd;
+                const pf_v2h a1 = (__builtin_bit_cast(pf_v2h, perm(c64, u0, 0x07030702u)) + off) * dd;
+                const pf_v2h a2 = (__builtin_bit_cast(pf_v2h, perm(c64, u1, 0x07010700u)) + off) * dd;
+                const pf_v2h a3 = (__builtin_bit_cast(pf_v2h, perm(c64, u1, 0x07030702u)) + off) * dd;
+                fa[kk][a] = pf_v8h{a0[0], a0[1], a1[0], a1[1], a2[0], a2[1], a3[0], a3[1]};
+            }
+        if (k0 + BK < K) { M5_G8P_FETCH(k0 + BK) M5_G8P_WLOAD(k0 + BK) }
+#pragma unroll
+        for (int kk = 0; kk < NKK; ++kk)
+#pragma unroll
+            for (int b = 0; b < TB; ++b) {
+                const pf_v8h bh = *(const pf_v8h*) &sx[buf][b * 16 + l16][kk * 16 + g * 8];
+#pragma unroll
+                for (int a = 0; a < TA; ++a) acc[a][b] = pf_wmma(fa[kk][a], bh, acc[a][b]);
+            }
+        if (k0 + BK < K) { M5_G8P_PUT(buf ^ 1) }
+        pf_sync();
+        buf ^= 1;
+    }
+#undef M5_G8P_FETCH
+#undef M5_G8P_PUT
+#undef M5_G8P_WLOAD
+#pragma unroll
+    for (int b = 0; b < TB; ++b) {
+        const int t = t0 + b * 16 + l16;
+        if (t >= T) continue;
+        const float sc = xs[t];
+#pragma unroll
+        for (int a = 0; a < TA; ++a)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int o = o0 + a * 16 + g * 8 + i;
+                if (o >= N) break;
+                float* y = Y + size_t(t) * ldy + o;
+                float v = acc[a][b][i] * sc;
+                if (act == 1) v = relu2c(v);
+                *y = add ? *y + v : v;
+            }
+    }
+}
+
 // the routed experts on rows grouped by expert: tiles[3 * i] = (expert, first grouped row, rows <= 64); grouped row r
 // reads input row src[r]. Wp[e]: expert e's slot (on the card or staging). UP: Y = relu2c(up . x), N 4096, K 768;
 // otherwise Y = down . x, N 768, K 4096.
@@ -261,6 +359,102 @@ __global__ void __launch_bounds__(256) k_gemm_mx_grp(const uint8_t* const* __res
                 // (UP without the lo half: relu2c is 0 .. 256, so the result goes straight out as one fp16 number)
                 if constexpr (UP && !LO) ((_Float16*) Yv)[size_t(r0 + t) * N + o] = (_Float16) relu2c(v);
                 else ((float*) Yv)[size_t(r0 + t) * N + o] = UP ? relu2c(v) : v;
+            }
+    }
+}
+
+// k_gemm_mx_grp without the lo half, TB 16-row tiles a warp (tiles of up to 16 TB rows), the weights' raw bytes for
+// the next 64 k loaded while this step computes (a 32-value block's 16 bytes serve two 16-k steps: low nibbles, then high)
+template <bool UP, int TB>
+__global__ void __launch_bounds__(256) k_gemm_mx_grp_p(const uint8_t* const* __restrict__ Wp, const uint16_t* __restrict__ xh,
+                                                       const float* __restrict__ xs, const int* __restrict__ src,
+                                                       const int* __restrict__ tiles, void* __restrict__ Yv) {
+    constexpr int TA = 2, BN = TB * 16, BK = 64, LD = BK + 8, NF = BN * BK / 8 / 256, N = UP ? kFfE : kLat, K = UP ? kLat : kFfE;
+    __shared__ __align__(16) uint16_t sx[2][BN][LD];
+    __shared__ int srow[BN];
+    const int tile = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, l16 = lane & 15, g = lane >> 4;
+    const int e = tiles[3 * tile], r0 = tiles[3 * tile + 1], rn = tiles[3 * tile + 2];
+    const int o0 = blockIdx.x * 256 + warp * TA * 16;
+    if (tid < BN) srow[tid] = tid < rn ? (src ? src[r0 + tid] : r0 + tid) : -1;
+    pf_sync();
+    const M4 M = UP ? up_of(Wp[e]) : down_of(Wp[e]);
+    int wrow[TA];
+#pragma unroll
+    for (int a = 0; a < TA; ++a) wrow[a] = min(o0 + a * 16 + l16, N - 1);
+    uint4 rb[NF];
+    uint2 wq[2][TA];
+    uint32_t we[2][TA];
+#define M5_MXP_FETCH(k0)                                                                                \
+    _Pragma("unroll") for (int j = 0; j < NF; ++j) {                                                   \
+        const int i = tid + j * 256, t = i >> 3, c = (i & 7) * 8, row = srow[t];                       \
+        rb[j] = row >= 0 ? *(const uint4*) (xh + size_t(row) * K + (k0) + c) : make_uint4(0, 0, 0, 0); \
+    }
+#define M5_MXP_PUT(bf)                                                                                  \
+    _Pragma("unroll") for (int j = 0; j < NF; ++j) {                                                   \
+        const int i = tid + j * 256, t = i >> 3, c = (i & 7) * 8;                                      \
+        *(uint4*) &sx[bf][t][c] = rb[j];                                                               \
+    }
+#define M5_MXP_WLOAD(k0)                                                                                \
+    _Pragma("unroll") for (int h = 0; h < 2; ++h)                                                      \
+    _Pragma("unroll") for (int a = 0; a < TA; ++a) {                                                   \
+        const int b = ((k0) >> 5) + h;                                                                 \
+        wq[h][a] = *(const uint2*) (M.q + size_t(wrow[a]) * (K / 2) + b * 16 + g * 8);                \
+        we[h][a] = M.e[size_t(wrow[a]) * (K / 32) + b];                                                \
+    }
+    pf_v8f acc[TA][TB];
+#pragma unroll
+    for (int a = 0; a < TA; ++a)
+#pragma unroll
+        for (int b = 0; b < TB; ++b) acc[a][b] = pf_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    M5_MXP_FETCH(0)
+    M5_MXP_PUT(0)
+    M5_MXP_WLOAD(0)
+    pf_sync();
+    int buf = 0;
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        pf_v8h fa[4][TA];
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+            for (int a = 0; a < TA; ++a) {
+                const uint2 q = wq[kk >> 1][a];
+                const int sh = (kk & 1) * 4;
+                const _Float16 sc = (_Float16) e8_half(we[kk >> 1][a]);
+                _Float16 o[8];
+                fp4h4((q.x >> sh) & 0x0F0F0F0Fu, sc, o);
+                fp4h4((q.y >> sh) & 0x0F0F0F0Fu, sc, o + 4);
+                fa[kk][a] = pf_v8h{o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]};
+            }
+        if (k0 + BK < K) { M5_MXP_FETCH(k0 + BK) M5_MXP_WLOAD(k0 + BK) }
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+            for (int b = 0; b < TB; ++b) {
+                const pf_v8h bh = *(const pf_v8h*) &sx[buf][b * 16 + l16][kk * 16 + g * 8];
+#pragma unroll
+                for (int a = 0; a < TA; ++a) acc[a][b] = pf_wmma(fa[kk][a], bh, acc[a][b]);
+            }
+        if (k0 + BK < K) { M5_MXP_PUT(buf ^ 1) }
+        pf_sync();
+        buf ^= 1;
+    }
+#undef M5_MXP_FETCH
+#undef M5_MXP_PUT
+#undef M5_MXP_WLOAD
+#pragma unroll
+    for (int b = 0; b < TB; ++b) {
+        const int t = b * 16 + l16;
+        if (t >= rn) continue;
+        const float sc = xs ? xs[srow[t]] : 1.f;
+#pragma unroll
+        for (int a = 0; a < TA; ++a)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int o = o0 + a * 16 + g * 8 + i;
+                const float v = acc[a][b][i] * sc;
+                if constexpr (UP) ((_Float16*) Yv)[size_t(r0 + t) * N + o] = (_Float16) relu2c(v);
+                else ((float*) Yv)[size_t(r0 + t) * N + o] = v;
             }
     }
 }
@@ -839,4 +1033,107 @@ __global__ void __launch_bounds__(64) k_pf_att_mma(const float* qkv, const __hal
     for (int j = 0; j < 8; ++j)
 #pragma unroll
         for (int i = 0; i < 8; ++i) out[size_t(t) * kAq + (g * 8 + i) * kHd + w * 128 + j * 16 + l16] = o[j][i] / ls[i];
+}
+// the indexer's choices as bits: row t of mask (mw words) has bit p set when lists[t] holds key p (every bit when
+// nsel[t] is 0: no choice made); grid T, 256 threads
+__global__ void __launch_bounds__(256) k_att_mask(const int* lists, const int* nsel, int mw, uint32_t* mask) {
+    extern __shared__ uint32_t mrow[];
+    const int t = blockIdx.x, ns = nsel[t];
+    for (int i = threadIdx.x; i < mw; i += 256) mrow[i] = ns ? 0u : ~0u;   // (no list: every key, as k_pf_att_mma reads it)
+    __syncthreads();
+    for (int i = threadIdx.x; i < ns; i += 256) {
+        const int p = lists[size_t(t) * kTopKeys + i];
+        atomicOr(&mrow[p >> 5], 1u << (p & 31));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < mw; i += 256) mask[size_t(t) * mw + i] = mrow[i];
+}
+// prompt attention, QB query positions a block (warp w: position p0 + t0 + w, its 16 heads the matrix rows, all 256 output
+// dims): the keys 0 .. the block's last position in order, 16 at a time through LDS (shared by the QB queries, V stored
+// transposed); a key counts for a query when it is not after it and, with mask, its bit is set; a 16-key step no query
+// of the block uses is skipped. The same sums as k_pf_att_mma over the same keys, in position order.
+template <int QB>
+__global__ void __launch_bounds__(QB * 32) k_pf_att_blk(const float* qkv, const __half* K, const __half* V, int p0, int T, float* out,
+                                                        const uint32_t* mask, int mw) {
+    const int t0 = blockIdx.x * QB, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, g = lane >> 4;
+    const int t = t0 + w, live = t < T, pos = p0 + t, last = p0 + min(t0 + QB, T) - 1;
+    __shared__ __align__(16) _Float16 sk[16][kHd + 8];
+    __shared__ __align__(16) _Float16 svt[kHd][16 + 8];
+    __shared__ __align__(16) _Float16 sp[QB][16][16 + 8];
+    __shared__ uint32_t used;
+    pf_v8h qf[kHd / 16];
+    {
+        const float* q = qkv + size_t(live ? t : t0) * kQkv + l16 * kHd;
+        const float sc = rsqrtf(float(kHd));
+#pragma unroll
+        for (int s = 0; s < kHd / 16; ++s)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qf[s][i] = (_Float16) (q[s * 16 + g * 8 + i] * sc);
+    }
+    pf_v8f o[kHd / 16];
+#pragma unroll
+    for (int j = 0; j < kHd / 16; ++j) o[j] = pf_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    float m[8], ls[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; ls[i] = 0.f; }
+    for (int k0 = 0; k0 <= last; k0 += 16) {
+        // this query's 16 keys as bits (causal, then the indexer's choice)
+        uint32_t bits = 0;
+        if (live && k0 <= pos) {
+            bits = pos - k0 >= 15 ? 0xFFFFu : (1u << (pos - k0 + 1)) - 1u;
+            if (mask) bits &= mask[size_t(t) * mw + (k0 >> 5)] >> (k0 & 16);
+        }
+        if (tid == 0) used = 0;
+        __syncthreads();
+        if (lane == 0 && bits) atomicOr(&used, 1u);
+        __syncthreads();
+        if (!used) continue;   // (no query of the block takes any of these keys)
+        for (int j = tid; j < 16 * (kHd / 8); j += QB * 32) {
+            const int key = j / (kHd / 8), c = (j % (kHd / 8)) * 8, p = k0 + key;
+            uint4 kk = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (p <= last) { kk = *(const uint4*) (K + size_t(p) * kHd + c); vv = *(const uint4*) (V + size_t(p) * kHd + c); }
+            *(uint4*) &sk[key][c] = kk;
+            const _Float16* hv = (const _Float16*) &vv;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) svt[c + e][key] = hv[e];
+        }
+        __syncthreads();
+        if (bits) {
+            pf_v8f s = pf_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int st = 0; st < kHd / 16; ++st) s = pf_wmma(qf[st], *(const pf_v8h*) &sk[l16][st * 16 + g * 8], s);
+            // s[i]: head g * 8 + i, key k0 + l16
+            const bool valid = (bits >> l16) & 1u;
+            float corr[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float mx = valid ? s[i] : -INFINITY;
+                for (int x = 1; x < 16; x <<= 1) mx = fmaxf(mx, __shfl_xor(mx, x, 32));
+                const float mn = fmaxf(m[i], mx);   // (finite: this step has a key)
+                corr[i] = expf(m[i] - mn);
+                const float pr = valid ? expf(s[i] - mn) : 0.f;
+                float ps = pr;
+                for (int x = 1; x < 16; x <<= 1) ps += __shfl_xor(ps, x, 32);
+                ls[i] = ls[i] * corr[i] + ps;
+                m[i] = mn;
+                sp[w][g * 8 + i][l16] = (_Float16) pr;
+            }
+#pragma unroll
+            for (int j = 0; j < kHd / 16; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[j][i] *= corr[i];
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+            const pf_v8h pa = *(const pf_v8h*) &sp[w][l16][g * 8];   // (written and read by this warp only)
+#pragma unroll
+            for (int j = 0; j < kHd / 16; ++j) o[j] = pf_wmma(pa, *(const pf_v8h*) &svt[j * 16 + l16][g * 8], o[j]);
+        }
+        __syncthreads();
+    }
+    if (!live) return;
+#pragma unroll
+    for (int j = 0; j < kHd / 16; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) out[size_t(t) * kAq + (g * 8 + i) * kHd + j * 16 + l16] = o[j][i] / ls[i];
 }
