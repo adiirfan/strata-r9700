@@ -53,6 +53,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata-gptoss PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata-gptoss PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
 
+  # Mistral 5 Nano / NemoChonk 95B-A7B (src/mistral5): its own program on Mistral's consolidated safetensors, dense
+  # weights Q8_0 at load, MXFP4 experts split card / CPU as strata-gptoss
+  add_executable(strata-mistral5 src/mistral5/m5_main.cu src/mistral5/m5_cpu.cpp)
+  set_source_files_properties(src/mistral5/m5_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+  target_include_directories(strata-mistral5 PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(strata-mistral5 PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)
+
   # Gemma 4 26B-A4B (src/gemma4): its own program on the GGUF's Q8_0, the whole model on the card
   add_executable(strata-gemma4 src/gemma4/gemma4_main.cu)
   target_include_directories(strata-gemma4 PRIVATE ${_strata_gpu_include_directories})

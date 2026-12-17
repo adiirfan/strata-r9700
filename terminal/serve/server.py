@@ -330,7 +330,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
-                            FlintParser, Gemma4Parser, HarmonyParser, InklingParser,
+                            FlintParser, Gemma4Parser, HarmonyParser, InklingParser, Mistral5Parser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
@@ -4662,6 +4662,18 @@ def gptoss_kwargs(kwargs: dict) -> dict:
     kw["reasoning_effort"] = {"xhigh": "high", "max": "high", None: "medium", "": "medium"}.get(e, e)
     return kw
 
+def mistral5_kwargs(kwargs: dict) -> dict:
+    """Mistral 5's settings block knows low / high / max (its default high); thinking off is low (it cannot be turned
+    off), medium is high, xhigh is max."""
+    kw = dict(kwargs)
+    e = kw.pop("reasoning_effort", None)
+    if kw.pop("enable_thinking", None) is False or e in ("off", "none", "minimal"):
+        e = "low"
+    kw["reasoning_effort"] = {"medium": "high", "xhigh": "max", None: "high", "": "high"}.get(e, e)
+    if kw["reasoning_effort"] not in ("low", "high", "max"):
+        kw["reasoning_effort"] = "high"
+    return kw
+
 #: #7084: Inkling's thinking budget stays armed after a wrap-up, for a thinking turn the model opens again: at most this many tokens of it (or the budget, when smaller).
 #: 0 spends the budget once, as 0.2.21 did.
 INKLING_REWRAP_BUDGET = 512
@@ -6039,6 +6051,8 @@ class Service:
             return self.template.render(messages, tools=gptoss_tools(tools), **gptoss_kwargs(kwargs))
         if MODEL_FAMILY == "gemma4":
             return self.template.render(messages, tools=gemma4_tools(tools), **gemma4_kwargs(kwargs))
+        if MODEL_FAMILY == "mistral5":                 # (the tools in OpenAI's wrapper, as mistral_common writes them)
+            return self.template.render(messages, tools=gptoss_tools(tools), **mistral5_kwargs(kwargs))
         if MODEL_FAMILY == "inkling":
             return self.template.render(messages, tools=tools, **inkling_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
@@ -6425,6 +6439,8 @@ class Service:
                 kw, marked_tools = gptoss_kwargs(kw), gptoss_tools(marked_tools)
             elif MODEL_FAMILY == "gemma4":
                 kw, marked_tools = gemma4_kwargs(kw), gemma4_tools(marked_tools)
+            elif MODEL_FAMILY == "mistral5":
+                kw, marked_tools = mistral5_kwargs(kw), gptoss_tools(marked_tools)
             elif MODEL_FAMILY == "inkling":
                 kw = inkling_kwargs(kw)
             elif self.inkling:
@@ -10429,7 +10445,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         # the families on engines of their own write their calls and reasoning in their own form (Flint and Ling: GLM-style
         # calls; gpt-oss: harmony; Gemma 4 and Inkling: their own markers), turned into the template form as they stream
         family_parser = {"flint": FlintParser, "ling": FlintParser, "gptoss": HarmonyParser, "gemma4": Gemma4Parser,
-                         "inkling": InklingParser}.get(MODEL_FAMILY)
+                         "inkling": InklingParser, "mistral5": Mistral5Parser}.get(MODEL_FAMILY)
         if family_parser is not None:
             svc.parser_cls = family_parser
         if svc.hy4:

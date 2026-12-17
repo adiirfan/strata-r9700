@@ -3654,6 +3654,115 @@ class Gemma4Parser(OutputParser):
         return out + super().finish(*a, **kw)
 
 
+class Mistral5Parser(OutputParser):
+    """Mistral 5 thinks in `[THINK]...[/THINK]` and calls a tool as `[TOOL_CALLS]NAME[ARGS]{json}` (several calls one
+    after another; `</s>`, a stop token, ends the turn). This rewrites that, as it streams, into the form OutputParser
+    reads: the thinking is the reasoning, `</think>` follows it (or comes first when the reply starts without one), and
+    a call becomes `<tool_call>\\n<function=NAME>\\n<parameter=K>\\nV\\n</parameter>...`."""
+
+    MARKS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
+
+    def __init__(self, *a, **kw):
+        kw["thinking"] = True
+        super().__init__(*a, **kw)
+        self.mstate = "start"        # start | thought | text | name (after [TOOL_CALLS]) | args (after [ARGS])
+        self.mbuf = ""
+        self.cname = ""
+        self.cargs = ""
+        self.closed = False
+
+    def _close_think(self) -> str:
+        if self.closed:
+            return ""
+        self.closed = True
+        return "\n" + THINK_END      # (a line break first, as Gemma4Parser: a `</think>` after a quote mark reads as quoted)
+
+    def _emit_call(self) -> str:
+        name, args = self.cname.strip(), self.cargs.strip()
+        self.cname = self.cargs = ""
+        out = [self._close_think(), "<tool_call>\n"]
+        try:
+            parsed = json.loads(args) if args else {}
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):  # (not an object: the JSON form, which the recovery path reads)
+            out.append(json.dumps({"name": name, "arguments": parsed if parsed is not None else args}, ensure_ascii=False))
+            out.append("\n</tool_call>")
+            return "".join(out)
+        out.append("<function=" + name + ">\n")
+        for k, v in parsed.items():
+            out.append(f"<parameter={k}>\n{v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}\n</parameter>\n")
+        out.append("</function>\n</tool_call>")
+        return "".join(out)
+
+    def _plain(self, t: str) -> str:
+        if not t:
+            return ""
+        if self.mstate == "start":
+            if not t.strip():
+                return ""
+            self.mstate = "text"
+            return self._close_think() + t.lstrip()
+        if self.mstate == "name":
+            self.cname += t
+            return ""
+        if self.mstate == "args":
+            self.cargs += t
+            return ""
+        return t
+
+    def _mark(self, m: str) -> str:
+        if m == "[THINK]" and self.mstate in ("start", "text") and not self.closed:
+            self.mstate = "thought"
+            return ""
+        if m == "[/THINK]" and self.mstate == "thought":
+            self.mstate = "text"
+            return self._close_think()
+        if m == "[TOOL_CALLS]":
+            pre = self._emit_call() if self.mstate == "args" else ""
+            self.mstate, self.cname, self.cargs = "name", "", ""
+            return pre
+        if m == "[ARGS]" and self.mstate == "name":
+            self.mstate = "args"
+            return ""
+        return "" if m in ("[THINK]", "[/THINK]") else self._plain(m)
+
+    def _translate(self, final: bool = False) -> str:
+        out = []
+        while self.mbuf:
+            i = self.mbuf.find("[")
+            if i < 0:
+                out.append(self._plain(self.mbuf))
+                self.mbuf = ""
+                break
+            out.append(self._plain(self.mbuf[:i]))
+            rest = self.mbuf[i:]
+            m = next((t for t in self.MARKS if rest.startswith(t)), None)
+            if m is None and not final and any(t.startswith(rest) for t in self.MARKS):
+                self.mbuf = rest
+                break
+            if m is None:
+                out.append(self._plain("["))
+                self.mbuf = rest[1:]
+            else:
+                out.append(self._mark(m))
+                self.mbuf = rest[len(m):]
+        return "".join(out)
+
+    def feed(self, delta: str) -> list[Event]:
+        self.mbuf += delta
+        return super().feed(self._translate())
+
+    def finish(self, *a, **kw):
+        tail = self._translate(final=True)
+        if self.mstate == "args":
+            tail += self._emit_call()
+        elif self.mstate == "thought":
+            tail += self._close_think()
+        out = super().feed(tail) if tail else []
+        return out + super().finish(*a, **kw)
+
+
 class JsonOutputParser(OutputParser):
     """The parser for a model whose chat template tells it to write each call as JSON inside the wrapper:
     `<tool_call>\n{"name": NAME, "arguments": {...}}\n</tool_call>` (Qwen3, Hermes).  OutputParser already reads that form, but only
