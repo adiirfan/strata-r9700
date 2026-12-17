@@ -316,6 +316,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         dense_ = shared->dense_;
         experts_ = shared->experts_;
+        nexp_ = shared->nexp_; nexp_L_ = shared->nexp_L_; exp_bytes_ = shared->exp_bytes_;
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
@@ -353,11 +354,37 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // ---- the 512 routed experts, one blob each
     if (shared == nullptr) {
-        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        int ngu = -1, nd = -1;
+        if (FILE* nf = std::fopen((rt_dir + "/experts_native.txt").c_str(), "r")) {
+            if (std::fscanf(nf, "%d %d", &ngu, &nd) != 2) ngu = -1;
+            std::fclose(nf);
+        }
+        if (ngu >= 0) {
+            if (!strata::kernels::native_expert_supported(ngu, nd, g.n_embd, g.n_ff)) {
+                err = "mtp: experts_native.txt names types " + std::to_string(ngu) + " / " + std::to_string(nd) + " this build cannot run";
+                return false;
+            }
+            nexp_ = true;
+            nexp_L_ = strata::kernels::native_expert_layout(ngu, nd, g.n_embd, g.n_ff);
+        }
+        const uint64_t bytes = nexp_ ? (uint64_t) g.n_expert * nexp_L_.bytes : (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        exp_bytes_ = bytes;
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
-        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
-        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
+        FILE* f = std::fopen((rt_dir + (nexp_ ? "/experts_native.bin" : "/experts.bin")).c_str(), "rb");
+        if (f == nullptr) { err = nexp_ ? "mtp: cannot open experts_native.bin" : "mtp: cannot open experts.bin"; return false; }
+        if (nexp_) {
+            std::fseek(f, 0, SEEK_END);
+            const long long have = (long long) std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (have != (long long) bytes) {
+                std::fclose(f);
+                err = "mtp: experts_native.bin holds " + std::to_string(have) + " bytes, the layout needs " + std::to_string(bytes);
+                return false;
+            }
+            std::fprintf(stderr, "strata mtp: routed experts in native types %d / %d (%zu bytes each)\n", nexp_L_.gu_type,
+                         nexp_L_.d_type, nexp_L_.bytes);
+        }
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
@@ -476,6 +503,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        nexp_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+        nexp_scratch_ = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -564,9 +593,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      (double) vram_ / 1048576.0);
     } else {
         std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) exp_bytes_ / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                     files_s > 0 ? ((double) exp_bytes_ + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     }
     return true;
@@ -609,7 +638,7 @@ void MtpDrafter::record_top2(int j) {
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
 uint64_t MtpDrafter::experts_bytes() const {
     if (!owns_weights_ || g_ == nullptr || experts_ == nullptr) return 0;   // a shared drafter's experts are the owner's
-    return (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
+    return exp_bytes_ ? exp_bytes_ : (uint64_t) g_->n_expert * strata::kernels::cpu::BLOB;
 }
 
 bool MtpDrafter::experts_lend(std::string& err) {
@@ -1317,11 +1346,19 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+        if (nexp_) {   // qwen4: native-format experts (experts_native.bin)
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) nexp_L_.bytes, grp_ptr_, grp_start_, grp_counts_,
+                               hit_dst_, hit_slot_, cs);
+            native_quantize_q8_1(mixed_, nexp_xq_, (int) N, (int) T, cs);
+            native_expert_grouped(nexp_L_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                                  nexp_xq_, nexp_scratch_, parts_, cs);
+        } else {
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
+        }
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }

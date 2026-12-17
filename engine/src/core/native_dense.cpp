@@ -573,6 +573,22 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+        if (hc_q8_env()) {   // qwen4: every HC Q8_0 copy into the packed layout its readers take (fused_gr_q8_repack)
+            uint64_t most = 0;
+            for (const auto& [name, ref] : table.table_) if (ref.hc_q8 != nullptr) most = (std::max)(most, (uint64_t) ref.elements / 32 * 34);
+            if (most != 0) {
+                void* tmp = nullptr;
+                if (cudaMalloc(&tmp, most) != cudaSuccess) { err = "native dense (STRATA_HC_Q8): repack scratch"; return false; }
+                for (auto& [name, ref] : table.table_)
+                    if (ref.hc_q8 != nullptr &&
+                        !strata::kernels::fused_gr_q8_repack((uint8_t*) ref.hc_q8, (int64_t) ref.elements / 32, (uint8_t*) tmp, nullptr)) {
+                        cudaFree(tmp); err = "native dense (STRATA_HC_Q8): repack " + name; return false;
+                    }
+                const bool ok = cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess;
+                cudaFree(tmp);
+                if (!ok) { err = "native dense (STRATA_HC_Q8): the repack failed"; return false; }
+            }
+        }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)

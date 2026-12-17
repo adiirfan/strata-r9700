@@ -159,7 +159,8 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "glm" (glm4 / glm5),
     "gpt4o", or None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    if p in ("qwen35", "qwen4"):
+        # qwen4 (Qwen4's GGUFs, llama.cpp b12974): the qwen35 split, plus ignore_merges (Tokenizer below)
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
@@ -184,7 +185,7 @@ class Tokenizer:
         self.spm = spm
         self.pre = pre
         # (GLM_PATTERN above; or the tokenizer.json says so: Inkling 2's o200k-style BPE)
-        self.ignore_merges = pre in ("glm4", "glm5") if ignore_merges is None else bool(ignore_merges)
+        self.ignore_merges = pre in ("glm4", "glm5", "qwen4") if ignore_merges is None else bool(ignore_merges)
         if not spm and not pattern and pre_tokenizer_kind(pre) is None:
             # (spm and pattern bring their own split: Gemma 4, and the families whose tokenizer.json gives it)
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
@@ -221,7 +222,7 @@ class Tokenizer:
             else:
                 self._re = regex.compile(pattern)
                 self._split = self._re.findall
-        elif self.ignore_merges:
+        elif self.ignore_merges and pre_tokenizer_kind(pre) == "glm":
             self._re = regex.compile(GLM_PATTERN)
             self._split = self._re.findall
         elif pre == "gpt-4o":
@@ -630,6 +631,10 @@ def extract(gguf_path, out_dir) -> dict:
         cfg["pre_pattern"] = r"[^\n]+|[\n]+"
         cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4; spaces as U+2581 first)"
         cfg["add_bos_token"] = True
+    if tk.pre == "qwen4":
+        # llama.cpp's qwen4 case: the qwen35 split with ignore_merges (a piece that is a whole token is kept whole)
+        cfg["ignore_merges"] = True
+        cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (tokenizer_pre qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 + ignore_merges)"
     if tk.pre == "gpt-4o":
         cfg["pre_pattern"] = GPT4O_PATTERN
         cfg["pre_pattern_source"] = "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O, the original regex)"

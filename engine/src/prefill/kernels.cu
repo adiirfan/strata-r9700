@@ -3449,15 +3449,15 @@ __global__ void moe_combine4_bf16_kernel(const uint16_t* __restrict__ Dm, const 
     if (i >= T * (N / 4)) return;
     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    uint2 v[10];
-    float ww[10];
+    uint2 v[KU];
+    float ww[KU];
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
-        ww[k] = w[t * 10 + k];
-        v[k] = *reinterpret_cast<const uint2*>(Dm + (int64_t) slot[t * 10 + k] * N + d);
+    for (int k = 0; k < KU; ++k) {
+        ww[k] = w[t * KU + k];
+        v[k] = *reinterpret_cast<const uint2*>(Dm + (int64_t) slot[t * KU + k] * N + d);
     }
 #pragma unroll
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < KU; ++k) {
         s.x = fmaf(ww[k], __uint_as_float(v[k].x << 16), s.x); s.y = fmaf(ww[k], __uint_as_float(v[k].x & 0xFFFF0000u), s.y);
         s.z = fmaf(ww[k], __uint_as_float(v[k].y << 16), s.z); s.w = fmaf(ww[k], __uint_as_float(v[k].y & 0xFFFF0000u), s.w);
     }

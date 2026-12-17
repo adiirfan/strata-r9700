@@ -3927,6 +3927,18 @@ def inkling_kwargs(kwargs: dict) -> dict:
     return kw
 
 
+def qwen4_kwargs(kwargs: dict) -> dict:
+    """Qwen4's template reads reasoning_effort off / low / high / xhigh (default high) and raises when enable_thinking
+    and reasoning_effort disagree, so the two are folded into one reasoning_effort here."""
+    kw = dict(kwargs)
+    e = kw.pop("reasoning_effort", None)
+    if kw.pop("enable_thinking", None) is False or e in ("off", "none", "minimal"):
+        kw["reasoning_effort"] = "off"
+    elif e not in (None, ""):
+        kw["reasoning_effort"] = {"medium": "high", "max": "xhigh"}.get(e, e) if e in ("low", "medium", "high", "xhigh", "max") else "high"
+    return kw
+
+
 def gptoss_kwargs(kwargs: dict) -> dict:
     """gpt-oss's harmony template knows low / medium / high (its default medium), and thinking cannot be turned off
     (low instead)."""
@@ -5031,6 +5043,8 @@ class Service:
             return self.template.render(messages, tools=gemma4_tools(tools), **gemma4_kwargs(kwargs))
         if MODEL_FAMILY == "inkling":
             return self.template.render(messages, tools=tools, **inkling_kwargs(kwargs))
+        if MODEL_FAMILY == "qwen4":                   # the effort is in the system turn at the very start: no effort_end
+            return self.template.render(messages, tools=tools, **qwen4_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
@@ -5320,6 +5334,8 @@ class Service:
                 kw, marked_tools = gemma4_kwargs(kw), gemma4_tools(marked_tools)
             elif MODEL_FAMILY == "inkling":
                 kw = inkling_kwargs(kw)
+            elif MODEL_FAMILY == "qwen4":
+                kw = qwen4_kwargs(dict(kwargs, add_generation_prompt=False))
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
@@ -8707,7 +8723,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "glm5" if svc.model_arch == "glm5" else None)
+        svc.set_family("hy4" if svc.hy4 else "glm5" if svc.model_arch == "glm5" else "qwen4" if MODEL_FAMILY == "qwen4" else None)
         # the families on engines of their own write their calls and reasoning in their own form (Flint and Ling: GLM-style
         # calls; gpt-oss: harmony; Gemma 4 and Inkling: their own markers), turned into the template form as they stream
         family_parser = {"flint": FlintParser, "ling": FlintParser, "gptoss": HarmonyParser, "gemma4": Gemma4Parser,

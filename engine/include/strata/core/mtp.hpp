@@ -23,6 +23,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -321,6 +322,13 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    // qwen4: rt/experts_native.txt ("gu_type d_type") + experts_native.bin - the routed experts in a native format (one
+    // blob each: gate rows, up rows, down rows) run by native_expert_grouped instead of the Q2_0 blobs
+    bool nexp_ = false;
+    strata::kernels::NativeExpertLayout nexp_L_{};
+    uint64_t exp_bytes_ = 0;
+    uint8_t* nexp_xq_ = nullptr;
+    uint8_t* nexp_scratch_ = nullptr;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;

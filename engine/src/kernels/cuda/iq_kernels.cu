@@ -2265,6 +2265,72 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     }
 }
 
+// qwen4 DOWN-COMBINE: native_down_kernel, then the MoE combine of its row slice by the slice's last block (see
+// ExpertCombine).  Every block of a slice counts in once, including the group-stride ones with no group; the last one
+// reads the slice's parts (all written and fenced before their blocks counted in) and writes out[t][r] for every token
+// with combine_k10_vec4's expression: the first product rounded, one fmaf per expert in order, then + shared.
+template<int TD>
+__global__ void __launch_bounds__(256) native_down_combine_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                  const int32_t* __restrict__ grp_start,
+                                                                  const int32_t* __restrict__ n_groups,
+                                                                  const int32_t* __restrict__ ent_dst,
+                                                                  const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                  float* __restrict__ out, const float* __restrict__ cw,
+                                                                  const float* __restrict__ csh, float* __restrict__ cout,
+                                                                  int n_tok, int k_used, unsigned* __restrict__ cnt) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r < L.n_embd) {
+        const size_t off = L.down_off + (size_t) r * L.d_row;
+        const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+        const int ng = *n_groups;
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* wr = blob + off;
+            const float sd = L.tail_off ? ((const float*) (blob + L.tail_off))[2] : 1.0f;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                const float s = row_dot<TD>(wr, hq + (size_t) e * hb, nb, lane);
+                if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s * sd;
+            }
+        }
+    }
+    // release only (the writes done, no cache invalidation for the other blocks' weights); acquire in the last block
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    __shared__ bool s_last;
+    if (threadIdx.x == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&cnt[blockIdx.x], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = prev == gridDim.y - 1;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    const int r0 = blockIdx.x * 8;
+    for (int i = threadIdx.x; i < 8 * n_tok; i += blockDim.x) {
+        const int t = i >> 3, rr = r0 + (i & 7);
+        if (rr >= L.n_embd) continue;
+        // plain loads: the __threadfence above (device-scope acquire) has invalidated this CU's caches, and volatile
+        // ones were issued one at a time (8 dependent round trips to L2)
+        const float* p = out + (size_t) t * k_used * L.n_embd + rr;
+        const float* w = cw + (size_t) t * k_used;
+        float pv[16];
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+            if (k < k_used) pv[k] = __builtin_nontemporal_load(p + (size_t) k * L.n_embd);
+        float sum = pv[0] * w[0];
+#pragma unroll
+        for (int k = 1; k < 16; ++k)
+            if (k < k_used) sum = fmaf(pv[k], w[k], sum);
+        sum += csh[(size_t) t * L.n_embd + rr];
+        cout[(size_t) t * L.n_embd + rr] = sum;
+    }
+    if (threadIdx.x == 0) cnt[blockIdx.x] = 0u;
+}
+
 // the 8-lane down rows: IQ4_NL's K = 40, NVFP4's K = 20
 template<int TD, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n, int t,
@@ -2906,6 +2972,65 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
 #endif
         q8_1_store(h, hq, i);
     }
+}
+
+// qwen4 GU-SWQ (with DOWN-COMBINE's opt-in): native_gu_kernel, then swiglu_q8_1_entries_kernel's work for one
+// 32-column chunk by the chunk's last block (the 8 gate/up row blocks of the chunk x gridDim.y count in on cnt[c]):
+// every entry's h = silu(gate) * up for those columns and its q8_1 block, the same expression and q8_1_store.
+template<int TG>
+__global__ void __launch_bounds__(256) native_gu_swq_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                            const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups,
+                                                            const int32_t* __restrict__ ent_tok,
+                                                            const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                            float* __restrict__ gate, float* __restrict__ up,
+                                                            block_q8_1* __restrict__ hq, unsigned* __restrict__ cnt) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff
+    const int ng = *n_groups;
+    if (row < 2 * L.n_ff) {
+        const bool is_up = row >= L.n_ff;
+        const int r = is_up ? row - (int) L.n_ff : row;
+        const size_t off = (is_up ? L.up_off : 0) + (size_t) r * L.gu_row;
+        const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+            const uint8_t* wr = blob + off;
+            float scale = 1.0f;
+            if (L.tail_off) {
+                const float* tail = (const float*) (blob + L.tail_off);
+                scale = is_up ? tail[1] : tail[0];
+            }
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            for (int e = e0; e < e1; ++e) {
+                const float s = row_dot<TG>(wr, xq + (size_t) ent_tok[e] * xb, nb, lane);
+                if (lane == 0) (is_up ? up : gate)[(size_t) e * L.n_ff + r] = s * scale;
+            }
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    // the block's rows lie in one 32-column chunk (GU_ROWS divides 32, n_ff a multiple of 32)
+    const int r0 = (int) ((blockIdx.x * GU_ROWS) % L.n_ff), c = r0 / 32;
+    __shared__ bool s_last;
+    if (threadIdx.x == 0) {
+        const unsigned prev = __hip_atomic_fetch_add(&cnt[c], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = prev == (unsigned) (2 * (32 / GU_ROWS)) * gridDim.y - 1;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    const int lo = grp_start[0], hi = grp_start[ng];
+    for (int e = lo + warp; e < hi; e += 8) {
+        const long long i = (long long) e * L.n_ff + c * 32 + lane;
+        const float g = __builtin_nontemporal_load(gate + i);
+        const float h = (g / (1.0f + __expf(-g))) * __builtin_nontemporal_load(up + i);
+        q8_1_store(h, hq, i);
+    }
+    if (threadIdx.x == 0) cnt[c] = 0u;
 }
 
 // 147-verify (STRATA_GU_SWIGLU=1): native_gu_multi_kernel's 16-lane gate and up rows, SwiGLU and the q8_1 blocks in ONE
@@ -6645,10 +6770,28 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
     return gu || down;
 }
 
+namespace {
+thread_local ExpertCombine t_combine;
+thread_local bool t_combine_set = false, t_combine_taken = false;
+}
+bool gu_swq_on() { static const bool on = [] { const char* e = std::getenv("STRATA_GU_SWQ"); return !e || e[0] != '0'; }(); return on; }
+bool down_combine_on() { static const bool on = [] { const char* e = std::getenv("STRATA_DOWN_COMBINE_K"); return !e || e[0] != '0'; }(); return on; }
+void native_expert_set_combine(const ExpertCombine& c) { t_combine = c; t_combine_set = true; }
+bool native_expert_combine_taken() { return t_combine_taken; }
+bool native_expert_combine_on() {
+    // on the R9700 with Qwen4-35B-A3B: GU-SWQ no gain, DOWN-COMBINE slower (the down launch then waits
+    // for the shared expert's join, which the separate combine overlapped) - opt-in, STRATA_DOWN_COMBINE=1
+    static const bool on = [] { const char* e = std::getenv("STRATA_DOWN_COMBINE"); return e && e[0] == '1'; }();
+    return on;
+}
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
+    const bool cmb_set = t_combine_set && native_expert_combine_on();   // qwen4 DOWN-COMBINE: this call's only
+    const ExpertCombine cmb = t_combine;
+    t_combine_set = false;
+    t_combine_taken = false;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -6798,6 +6941,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     if (g_exp_phase != 2 && !gs_done) {
 #endif
+    // qwen4 GU-SWQ: the gate/up rows and SwiGLU + q8_1 in one launch (the plain native_gu_kernel case only)
+    bool gu_swq = false;
+    if constexpr (true) {
+        bool plain_gu = (L.gu_type == 13 || L.gu_type == 12) && !nib_layout(L) && !(expdec_mode() && expdec_gu_ok(L)) && g_exp_phase == 0 && !v1 &&
+                        L.had_block == 0 && L.tail_off == 0 && ggu.x == (unsigned) (2 * L.n_ff / GU_ROWS) && L.n_ff % 32 == 0 &&
+                        cmb_set && cmb.cnt != nullptr && L.n_ff / 32 <= 256 && gu_swq_on();
+#if defined(STRATA_HIP_GFX906)
+        plain_gu = false;
+#endif
+        if (plain_gu && L.gu_type == 13 && kSplit<13> && !(g_old_kernels || split_off<13>())) plain_gu = false;
+        if (plain_gu && L.gu_type == 12 && kSplit<12> && !(g_old_kernels || split_off<12>())) plain_gu = false;
+        if (plain_gu) {
+            if (L.gu_type == 13)
+                native_gu_swq_kernel<13><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, hq, cmb.cnt + 4096);
+            else
+                native_gu_swq_kernel<12><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, hq, cmb.cnt + 4096);
+            check("native_expert_grouped/gu+swq");
+            gu_swq = true;
+        }
+    }
+    if (!gu_swq) {
 #if STRATA_EXP_LAYOUTS
     const bool lds_gu = !nib_layout(L) && (em0 == 5 || em0 == 6 || em0 == 7 || em0 == 8) && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23);
     if (lds_gu) {
@@ -6866,6 +7030,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                                                                 (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
+    }   // !gu_swq
     }
     if (g_exp_phase == 1) return;
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
@@ -6908,6 +7073,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     } else
 #undef STRATA_D_AMD
 #endif
+    if (cmb_set && down_combine_on() && L.d_type == 8 && L.tail_off == 0 && !(expdec_mode() && expdec_down_ok(L)) && cmb.out != nullptr && cmb.n_tok >= 1 &&
+        cmb.k_used >= 1 && cmb.cnt != nullptr && gd.x <= 4096) {   // qwen4 DOWN-COMBINE
+        if (cmb.wait_event != nullptr) cudaStreamWaitEvent(s, (cudaEvent_t) cmb.wait_event, 0);
+        native_down_combine_kernel<8><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, cmb.weights,
+                                                         cmb.shared, cmb.out, cmb.n_tok, cmb.k_used, cmb.cnt);
+        t_combine_taken = true;
+        check("native_expert_grouped/down+combine");
+        return;
+    }
     if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
     switch (L.d_type) {
 #define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

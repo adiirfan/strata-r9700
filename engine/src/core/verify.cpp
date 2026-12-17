@@ -1197,6 +1197,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
+        dc_cnt_ = b.take<uint32_t>(2 * (uint64_t) strata::kernels::kExpertCombineCounters);   // qwen4 DOWN-COMBINE (zeroed arena)
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
     };
@@ -2659,10 +2660,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         };
         bool hits_in_combine = false;
         bool combine_mapped = false;   // qwen-decode STRATA_COMBINE_MAPPED took effect (set with the CPU share below)
+        bool down_combined = false;    // qwen4 DOWN-COMBINE: the down launch also did the combine
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
+            // qwen4 DOWN-COMBINE: the combine below (combine_k10_vec4's case) done by the down launch's last blocks
+            const bool dc = lay.native && strata::kernels::native_expert_combine_on() && !sg_gated_[grp] && dec_batch &&
+                            n > 1 && n <= 64 && native_moe_combine_enabled() && G <= 2 && dc_cnt_ != nullptr && (N & 3) == 0 &&
+                            ((((uintptr_t) parts_out) | ((uintptr_t) (shared_ + tb * N)) | ((uintptr_t) (bo_ + tb * N))) & 15u) == 0;
+            if (dc) {
+                strata::kernels::ExpertCombine c;
+                c.weights = w_ + tb * K;
+                c.shared = shared_ + tb * N;
+                c.out = bo_ + tb * N;
+                c.n_tok = n;
+                c.k_used = (int) K;
+                c.cnt = dc_cnt_ + (size_t) grp * strata::kernels::kExpertCombineCounters;
+                c.wait_event = (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr)
+                                   ? (void*) ev_join_ : nullptr;
+                strata::kernels::native_expert_set_combine(c);
+            }
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+            down_combined = dc && strata::kernels::native_expert_combine_taken();
             stamp(l, 20, grp);
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
@@ -2770,6 +2789,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+        if (down_combined) {   // qwen4 DOWN-COMBINE: done in the down launch
+        } else
         if (combine_mapped) {   // qwen-decode: copy_rows_from_mapped_after + the hits-added combine (gated or not)
             if (!hits_in_combine) { err = "verify combine: the mapped combine needs the hits-added combine"; return false; }
             try {

@@ -187,6 +187,10 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
 EFFORT_GLM = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
               "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
 _EFFORT_QWEN = dict(EFFORT)
+# Qwen4 (qwen4exp 35B-A3B and its fine-tunes): the template knows off, low, high (its default) and xhigh, and raises on
+# anything else - "medium" included - so medium is its default level and max its xhigh: use_family("qwen4")
+EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 _FAMILY: str | None = None
 
 
@@ -200,7 +204,7 @@ def use_family(family: str | None) -> None:
         from serve import hy4_dialect
         EFFORT.update(hy4_dialect.EFFORT)
         return
-    EFFORT.update(EFFORT_GLM if family == "glm5" else _EFFORT_QWEN)
+    EFFORT.update(EFFORT_GLM if family == "glm5" else EFFORT_QWEN4 if family == "qwen4" else _EFFORT_QWEN)
 
 
 def effort_kwargs(value) -> dict:

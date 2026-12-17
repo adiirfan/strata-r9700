@@ -71,6 +71,26 @@ bool native_expert_nib_supported(int gu_type, int d_type, int64_t n_embd, int64_
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
 
+/// qwen4 DOWN-COMBINE (STRATA_DOWN_COMBINE=1, default off): the next `native_expert_grouped` call on this thread also does
+/// the MoE combine of its down outputs - out[t][r] = sum_k w[t*k_used+k] * parts[t*k_used+k][r] + shared[t][r], the
+/// order and roundings of native_moe_combine_multi's combine_k10_vec4 - in the down launch: the last block of each row
+/// slice to finish (a device counter per slice, self-resetting) sums that slice.  `wait_event` (a cudaEvent_t, or null)
+/// is waited on just before the down launch (the shared expert's join).  `cnt`: kExpertCombineCounters zeroed device
+/// words owned by the caller (calls that may run at the same time need their own).  Taken only for a Q8_0 down at
+/// the plain kernel;
+/// `native_expert_combine_taken()` says whether the last call did it (else the caller combines as before).
+struct ExpertCombine {
+    const float* weights = nullptr;
+    const float* shared = nullptr;
+    float* out = nullptr;
+    int n_tok = 0, k_used = 0;
+    unsigned* cnt = nullptr;
+    void* wait_event = nullptr;
+};
+constexpr int kExpertCombineCounters = 4096 + 256;
+void native_expert_set_combine(const ExpertCombine& c);
+bool native_expert_combine_taken();
+bool native_expert_combine_on();
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);
 
