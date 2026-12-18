@@ -55,7 +55,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # Mistral 5 Nano / NemoChonk 95B-A7B (src/mistral5): its own program on Mistral's consolidated safetensors, dense
   # weights Q8_0 at load, MXFP4 experts split card / CPU as strata-gptoss
-  add_executable(strata-mistral5 src/mistral5/m5_main.cu src/mistral5/m5_cpu.cpp)
+  add_executable(strata-mistral5 src/mistral5/m5_main.cu src/mistral5/m5_cpu.cpp src/mistral5/m5_image.cpp)
   set_source_files_properties(src/mistral5/m5_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3")
   target_include_directories(strata-mistral5 PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata-mistral5 PRIVATE ${_strata_gpu_runtime_target} Threads::Threads)

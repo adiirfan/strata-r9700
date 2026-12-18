@@ -7,8 +7,10 @@
 //      DONE <generated> <prompt tokens> <prompt ms> <decode ms> <stop|length|cancel> 0 0 <reused> 0 0 0 0 0 <read> 0
 //   <- STOP (ends the running request), QUIT
 //
-// Keys: temperature, top_p, top_k (0 = off), min_p, seed; absent temperature (or 0) is greedy. Other keys are read and
-// ignored. The delta-product layers' states cannot be rewound, so a request continues from the cache only when every
+// Keys: temperature, top_p, top_k (0 = off), min_p, seed; absent temperature (or 0) is greedy. With --vision, image=<path>
+// (a space as %20, a percent sign as %25) once per picture, in prompt order: the prompt holds one [IMG] per picture, which
+// the engine replaces with the picture's layout (mistral_common's: rows of [IMG], [IMG_BREAK] after each, [IMG_END] last)
+// and the rows its picture reader makes; INFO says images=1. Other keys are read and ignored. The delta-product layers' states cannot be rewound, so a request continues from the cache only when every
 // token the cache holds starts its prompt (a conversation's next turn); otherwise it starts again from position 0.
 #pragma once
 #include <poll.h>
@@ -200,6 +202,8 @@ __global__ void __launch_bounds__(1024) k_sample_topk(const float* l, SamplePara
     state[1] = pick;
 }
 
+constexpr int kImgTok = 10, kImgBreak = 12, kImgEnd = 13;   // [IMG], [IMG_BREAK], [IMG_END] (params.json's vision_encoder)
+
 struct LineReader {
     std::string buf;
     bool eof = false;
@@ -230,8 +234,9 @@ struct LineReader {
 static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
     LineReader in;
     std::vector<int> live;                                         // the tokens whose K/V the cache holds, in order
+    std::vector<uint64_t> live_pic;                                // per token: its picture's hash (0: not a picture's)
     unsigned long long step_no = 0;
-    std::printf("INFO engine=strata-mistral5\n");
+    std::printf("INFO engine=strata-mistral5%s\n", m.vision ? " images=1" : "");
     std::printf("READY %d stop\n", m.max_ctx);
     std::fflush(stdout);
     auto is_eos = [&](int t) { return std::find(eos_ids.begin(), eos_ids.end(), t) != eos_ids.end(); };
@@ -247,6 +252,7 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
         float temperature = 0.f;
         SampleParams sp;
         bool seeded = false;
+        std::vector<std::string> images;
         size_t w = 2;
         for (; w + 1 < f.size(); ++w) {
             const size_t eq = f[w].find('=');
@@ -257,6 +263,15 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
             else if (k == "top_k") sp.top_k = std::atoi(v.c_str());
             else if (k == "min_p") sp.min_p = std::strtof(v.c_str(), nullptr);
             else if (k == "seed") { sp.seed = std::strtoull(v.c_str(), nullptr, 10); seeded = true; }
+            else if (k == "image") {
+                std::string d;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v.compare(i, 3, "%20") == 0) { d += ' '; i += 2; }
+                    else if (v.compare(i, 3, "%25") == 0) { d += '%'; i += 2; }
+                    else d += v[i];
+                }
+                images.push_back(d);
+            }
         }
         std::vector<int> ids;
         { std::stringstream ss(f.back()); for (std::string v; std::getline(ss, v, ',');) if (!v.empty()) ids.push_back(std::atoi(v.c_str())); }
@@ -264,6 +279,31 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
         bool bad = false;
         for (int t : ids) bad |= t < 0 || t >= m.vocab;
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); continue; }
+        // pictures: each [IMG] placeholder becomes its picture's layout; pic[i] marks the picture tokens (for reuse)
+        std::vector<uint64_t> pic(ids.size(), 0);
+        std::vector<m5img::Prepared> pics(images.size());
+        std::vector<int> pic_at;                                    // each picture's first position
+        if (!images.empty()) {
+            std::string err;
+            int holders = 0;
+            for (int t : ids) holders += t == kImgTok;
+            if (!m.vision) err = "this engine was started without --vision, so it cannot read pictures";
+            else if (size_t(holders) != images.size()) err = std::to_string(images.size()) + " pictures for " + std::to_string(holders) + " [IMG] placeholders";
+            for (size_t k = 0; err.empty() && k < images.size(); ++k) m5img::prepare_file(images[k], pics[k], err);
+            if (!err.empty()) { std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+            std::vector<int> x;
+            std::vector<uint64_t> xp;
+            size_t k = 0;
+            for (int t : ids) {
+                if (t != kImgTok) { x.push_back(t); xp.push_back(0); continue; }
+                pic_at.push_back(int(x.size()));
+                m5img::layout(pics[k].nx, pics[k].ny, kImgTok, kImgBreak, kImgEnd, x);
+                xp.resize(x.size(), pics[k].hash);
+                ++k;
+            }
+            ids.swap(x);
+            pic.swap(xp);
+        }
         if (int(ids.size()) + 2 > m.max_ctx) { std::printf("ERR the prompt (%zu tokens) does not fit the context (%d)\n", ids.size(), m.max_ctx); std::fflush(stdout); continue; }
         const bool sample = temperature > 0.f;
         sp.inv_temp = sample ? 1.f / temperature : 1.f;
@@ -273,10 +313,32 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
         // the shared prefix (at least one token is read again: its logits are the first token's); the sliding layers'
         // ring must still hold the window before it
         size_t reuse = 0;
-        while (reuse < live.size() && reuse < ids.size() && live[reuse] == ids[reuse]) ++reuse;
+        while (reuse < live.size() && reuse < ids.size() && live[reuse] == ids[reuse] && live_pic[reuse] == pic[reuse]) ++reuse;
+        if (!live.empty() && reuse < live.size() && std::getenv("M5_REUSE_LOG")) {   // (why a conversation's next turn starts again)
+            std::string a, b;
+            for (size_t k = reuse > 4 ? reuse - 4 : 0; k < std::min(live.size(), reuse + 6); ++k) a += " " + std::to_string(live[k]);
+            for (size_t k = reuse > 4 ? reuse - 4 : 0; k < std::min(ids.size(), reuse + 6); ++k) b += " " + std::to_string(ids[k]);
+            std::fprintf(stderr, "strata-mistral5: the cache holds %zu tokens; the prompt differs at %zu: cache%s | prompt%s\n", live.size(), reuse, a.c_str(), b.c_str());
+        }
         if (reuse != live.size() || reuse + 1 > ids.size()) reuse = 0;
         m.set_pos(int(reuse));
         live.resize(reuse);
+        live_pic.resize(reuse);
+        if (!pics.empty()) {   // the pictures after the reused part, read now (rows in prompt order, placed from position reuse)
+            std::vector<float> rows, one;
+            std::vector<int> map(ids.size() - reuse, -1);
+            std::string err;
+            int r = 0;
+            for (size_t k = 0; k < pics.size() && err.empty(); ++k) {
+                if (pic_at[k] < int(reuse)) continue;
+                if (!m.vision_encode(pics[k], one, err)) break;
+                rows.insert(rows.end(), one.begin(), one.end());
+                const size_t e = pic_at[k] + size_t(pics[k].ny) * (pics[k].nx + 1);
+                for (size_t p = pic_at[k]; p < e; ++p) if (ids[p] == kImgTok) map[p - reuse] = r++;
+            }
+            if (!err.empty()) { m.set_pos(0); live.clear(); live_pic.clear(); std::printf("ERR %s\n", err.c_str()); std::fflush(stdout); continue; }
+            m.set_images(rows, map, int(reuse));
+        }
         std::printf("RESUME %zu\n", reuse);
         std::fflush(stdout);
         bool cancelled = false;
@@ -286,9 +348,10 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
             const std::vector<int> c(ids.begin() + i, ids.begin() + e);
             // (a prompt piece copies every layer's experts to the card, so short pieces go through the writing path)
             static const size_t feed_max = size_t(std::getenv("M5_FEED") ? std::atoi(std::getenv("M5_FEED")) : 64);
-            if (c.size() > feed_max) m.prefill_chunk(c.data(), int(c.size()));
+            if (c.size() > feed_max || m.has_image(int(i), int(c.size()))) m.prefill_chunk(c.data(), int(c.size()));   // (picture rows: the prompt path)
             else m.feed(c);
             live.insert(live.end(), c.begin(), c.end());
+            live_pic.insert(live_pic.end(), pic.begin() + i, pic.begin() + e);
             read_n += int(c.size());
             i = e;
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -298,6 +361,7 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
             if (i < ids.size() && in.poll_line(l2) && l2 == "STOP") { cancelled = true; break; }
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        m.set_images({}, {});
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0 %d 0\n", ids.size(), prompt_ms, reuse, read_n);
             std::fflush(stdout);
@@ -326,6 +390,7 @@ static int serve(Model& m, const std::vector<int>& eos_ids, int chunk) {
             if (in.poll_line(l2) && l2 == "STOP") { finish = "cancel"; break; }
             m.step();                                          // (state[1] is tok: the step reads it on the card)
             live.push_back(tok);
+            live_pic.push_back(0);
             tok = pick();
         }
         const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();

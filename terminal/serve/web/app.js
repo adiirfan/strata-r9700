@@ -1298,6 +1298,8 @@ $("chat").addEventListener("toggle", (e) => {
 // tool-free replies from this in-memory session to the same model and effort.
 const qwen4CacheReplies = new WeakMap();
 function qwen4CacheKey(family, model, effort) {
+  // Mistral 5 keeps past thinking in its history: sent back, the engine continues from its cache (its pictures are not read again)
+  if (family === "mistral5" && model && effort) return JSON.stringify([model, effort]);
   return family === "qwen4" && model && ["low", "high", "xhigh"].includes(effort) ? JSON.stringify([model, effort]) : "";
 }
 function canReplayQwen4Reply(m) {

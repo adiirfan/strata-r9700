@@ -1,7 +1,8 @@
 {#- Mistral 5 (tekken v15): the layout mistral_common writes. System prompt, tools, then the settings block with the
-    reasoning effort (low / high / max; high when absent), then the turns. Past thinking stays in the history. -#}
+    reasoning effort (low / high / max; high when absent), then the turns. Past thinking stays in the history. A picture in a
+    user or tool message is one [IMG]. -#}
 {%- set effort = reasoning_effort if reasoning_effort in ["low", "high", "max"] else "high" -%}
-{%- set ns = namespace(system="") -%}
+{%- set ns = namespace(system="", parts="") -%}
 {%- for m in messages if m.role == "system" -%}
 {%- set ns.system = ns.system + ("\n\n" if ns.system else "") + (m.content if m.content is string else (m.content | map(attribute="text") | join(""))) -%}
 {%- endfor -%}
@@ -11,10 +12,15 @@
 [MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]
 {%- for m in messages if m.role != "system" -%}
 {%- set text = m.content if m.content is string else ((m.content or []) | selectattr("type", "equalto", "text") | map(attribute="text") | join("")) -%}
+{#- a picture is one [IMG] where it stands among the text (the engine puts the picture's layout and rows in its place) -#}
+{%- set ns.parts = "" -%}
+{%- if m.content is not string -%}{%- for p in m.content or [] -%}{%- if p.type == "text" -%}{%- set ns.parts = ns.parts + p.text -%}{%- elif p.type == "image" -%}{%- set ns.parts = ns.parts + "[IMG]" -%}{%- endif -%}{%- endfor -%}{%- set text = ns.parts -%}{%- endif -%}
 {%- if m.role == "user" -%}
 [INST]{{ text }}[/INST]
 {%- elif m.role == "assistant" -%}
 {%- set thinking = m.reasoning_content or m.reasoning or "" -%}
+{#- (the server's reader puts one line break before the end of the thinking: taken off again, so the turn matches what the model wrote) -#}
+{%- if thinking.endswith("\n") -%}{%- set thinking = thinking[:-1] -%}{%- endif -%}
 {%- if thinking -%}[THINK]{{ thinking }}[/THINK]{%- endif -%}
 {{ text or "" }}
 {%- for c in m.tool_calls or [] -%}

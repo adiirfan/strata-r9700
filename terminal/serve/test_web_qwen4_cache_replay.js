@@ -40,6 +40,9 @@ function harness(){
  await check("model switched",{after:({ctxt})=>ctxt.health.model="another-ultra"},undefined);
  await check("effort switched",{after:({ctxt})=>ctxt.settings.thinking="low"},undefined);
  await check("non-Qwen4 generation",{before:({ctxt})=>{ctxt.health.family="inkling2"}},undefined);
+ // Mistral 5 keeps past thinking in its history: sent back, the engine continues from its cache (and does not read the chat's pictures again)
+ await check("Mistral 5 generation",{before:({ctxt})=>{ctxt.health.family="mistral5"}},"Synthetic reasoning");
+ await check("Mistral 5, effort switched",{before:({ctxt})=>{ctxt.health.family="mistral5"},after:({ctxt})=>ctxt.settings.thinking="low"},undefined);
  await check("thinking off",{before:({ctxt})=>{ctxt.settings.thinking="none"}},undefined);
  await check("truncated",{before:()=>({term:"length"})},undefined);
  await check("stream ended without DONE",{before:()=>({done:false})},undefined);

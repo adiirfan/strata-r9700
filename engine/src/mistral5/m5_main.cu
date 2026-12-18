@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "m5_cpu.hpp"
+#include "m5_image.hpp"
 #include "m5_st.hpp"
 
 namespace {
@@ -1046,6 +1047,7 @@ __global__ void __launch_bounds__(1024) k_mtp_in_n(const uint16_t* table, const 
 }
 
 #include "m5_prefill.cuh"
+#include "m5_vision.cuh"
 
 // ---------------------------------------------------------------------------------------------------- the model
 float bf2f(uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; }
@@ -2532,6 +2534,13 @@ struct Model {
         split_in = nullptr; pw.u = nullptr;
         CK(hipMemcpyAsync(pids, toks, size_t(T) * 4, hipMemcpyHostToDevice, sm));
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
+        if (img_rows && pos - img_base < int(img_map.size()) && pos + T > img_base) {   // (the prompt's picture rows over their tokens')
+            std::vector<int> mp(T, -1);
+            for (int t = 0; t < T; ++t) { const int i = pos + t - img_base; if (i >= 0 && i < int(img_map.size())) mp[t] = img_map[i]; }
+            CK(hipMemcpyAsync(img_map_dev, mp.data(), size_t(T) * 4, hipMemcpyHostToDevice, sm));
+            k_pf_rows<<<T, 256, 0, sm>>>(pS, img_map_dev, img_rows);
+            CK(hipStreamSynchronize(sm));   // (mp is on this stack)
+        }
         if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
         mark("other");
         for (int bi = 0; bi < nmain; ++bi) pf_block(B[bi], T, pos);
@@ -2560,11 +2569,178 @@ struct Model {
         ring_chunk = false;
         pos += T;
     }
+    // pictures: rows (n x kD floats) for the prompt positions base + i with map[i] >= 0 (row map[i]); set_images({}, {})
+    // ends them
+    float* img_rows = nullptr;
+    int* img_map_dev = nullptr;
+    std::vector<int> img_map;
+    int img_base = 0;
+    void set_images(const std::vector<float>& rows, const std::vector<int>& map, int base = 0) {
+        if (img_rows) { CK(hipFree(img_rows)); img_rows = nullptr; }
+        img_map.clear();
+        if (rows.empty()) return;
+        CK(hipMalloc(&img_rows, rows.size() * 4));
+        CK(hipMemcpy(img_rows, rows.data(), rows.size() * 4, hipMemcpyHostToDevice));
+        if (!img_map_dev) CK(hipMalloc(&img_map_dev, size_t(TC) * 4));
+        img_map = map;
+        img_base = base;
+    }
+    bool has_image(int p0, int n) const {
+        for (int p = std::max(p0, img_base); p < p0 + n && p - img_base < int(img_map.size()); ++p) if (img_map[p - img_base] >= 0) return true;
+        return false;
+    }
     void prefill(const std::vector<int>& ids, const std::function<void(int)>& row_logits = nullptr) {
         for (size_t i = 0; i < ids.size(); i += TC) {
             const int T = int(std::min<size_t>(TC, ids.size() - i));
             prefill_chunk(ids.data() + i, T, row_logits);
         }
+    }
+
+    // ---- pictures (--vision): the tower's weights as fp16 in pinned host memory, stage by stage (0: the patch projection;
+    // 1 .. kVL: the layers; kVL + 1: merger and adapter), streamed to the card through two buffers in the prompt path's
+    // area while the stage before runs. A layer: wq | wk | wv (one product), wo, w1 | w3 (one product), w2.
+    static constexpr size_t kVLayer = size_t(3 * kVD) * kVD + size_t(kVD) * kVD + size_t(2 * kVF) * kVD + size_t(kVD) * kVF;
+    bool vision = false;
+    __half* vh = nullptr;
+    size_t voff[kVL + 3] = {};
+    float* vnorm = nullptr;                           // ln_pre, per layer attention / ffn norm, pre_mm_projector_norm
+    hipStream_t vs = nullptr;
+    hipEvent_t ev_vcopy[2], ev_vdone[2];
+    void vision_load() {
+        const auto t0 = std::chrono::steady_clock::now();
+        voff[0] = 0;
+        voff[1] = size_t(kVD) * m5img::kPatchKPad;
+        for (int l = 0; l < kVL; ++l) voff[l + 2] = voff[l + 1] + kVLayer;
+        voff[kVL + 2] = voff[kVL + 1] + size_t(kVD) * 4 * kVD + size_t(kVOut) * kVD + size_t(kVOut) * kVOut;
+        CK(hipHostMalloc(&vh, voff[kVL + 2] * 2, 0));
+        // bf16 -> fp16 (rows of K into rows of Kpad, the rest zero), on all cores
+        auto conv = [&](const std::string& name, __half* dst, int Kpad) {
+            const auto& t = st->need(name);
+            if (t.dtype != "BF16") { std::fprintf(stderr, "strata-mistral5: %s is %s, not BF16\n", name.c_str(), t.dtype.c_str()); std::exit(1); }
+            const int rows = int(t.shape[0]), K = int(t.elements() / rows);
+            const uint16_t* p = (const uint16_t*) t.data;
+            const int nt = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> th;
+            for (int k = 0; k < nt; ++k)
+                th.emplace_back([&, k]() {
+                    for (int r = k; r < rows; r += nt)
+                        for (int i = 0; i < Kpad; ++i) dst[size_t(r) * Kpad + i] = __float2half(i < K ? bf2f(p[size_t(r) * K + i]) : 0.f);
+                });
+            for (auto& x : th) x.join();
+            st->forget(t);
+            return size_t(rows) * Kpad;
+        };
+        const std::string ve = "vision_encoder.";
+        conv(ve + "patch_conv.weight", vh, m5img::kPatchKPad);
+        std::vector<float> norms;
+        auto norm = [&](const std::string& n) { auto v = to_f32(st->need(n)); norms.insert(norms.end(), v.begin(), v.end()); };
+        norm(ve + "ln_pre.weight");
+        for (int l = 0; l < kVL; ++l) {
+            const std::string a = ve + "transformer.layers." + std::to_string(l) + ".";
+            __half* d = vh + voff[l + 1];
+            for (const char* n : {"attention.wq.weight", "attention.wk.weight", "attention.wv.weight", "attention.wo.weight",
+                                  "feed_forward.w1.weight", "feed_forward.w3.weight", "feed_forward.w2.weight"})
+                d += conv(a + n, d, std::string(n) == "feed_forward.w2.weight" ? kVF : kVD);
+            norm(a + "attention_norm.weight");
+            norm(a + "ffn_norm.weight");
+        }
+        norm("pre_mm_projector_norm.weight");
+        __half* d = vh + voff[kVL + 1];
+        d += conv("patch_merger.merging_layer.weight", d, 4 * kVD);
+        d += conv("vision_language_adapter.w_in.weight", d, kVD);
+        conv("vision_language_adapter.w_out.weight", d, kVOut);
+        CK(hipMalloc(&vnorm, norms.size() * 4));
+        CK(hipMemcpy(vnorm, norms.data(), norms.size() * 4, hipMemcpyHostToDevice));
+        CK(hipStreamCreateWithFlags(&vs, hipStreamNonBlocking));
+        for (int i = 0; i < 2; ++i) { CK(hipEventCreateWithFlags(&ev_vcopy[i], hipEventDisableTiming)); CK(hipEventCreateWithFlags(&ev_vdone[i], hipEventDisableTiming)); }
+        vision = true;
+        std::fprintf(stderr, "strata-mistral5: picture reader ready (%.2f GB in host memory, %.1f s)\n", voff[kVL + 2] * 2 / 1e9,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    static inline const bool vlo = !std::getenv("M5_VISION_LO") || std::atoi(std::getenv("M5_VISION_LO"));   // (the inputs' lo half where pxl holds it)
+    void vgemm(const W16& W, const float* in, const float* nw, int n, float* out, int ldy, int add) {
+        for (int r = 0; r < n; r += TC) {
+            const int T = std::min(TC, n - r);
+            split_in = nullptr;
+            gemm(W, in + size_t(r) * W.K, nw, T, out + size_t(r) * ldy, ldy, add, 0, vlo && (pf_lo() || W.K <= kD));
+        }
+        split_in = nullptr;
+    }
+    // one picture's rows (P.nx * P.ny of them, kD wide) into out; the work buffers come from the prompt path's area
+    // (outside pxh, which the products use)
+    bool vision_encode(const m5img::Prepared& P, std::vector<float>& out, std::string& err) {
+        if (!vision) { err = "the picture reader is not loaded (start with --vision)"; return false; }
+        reclaim();
+        const int px = P.W / m5img::kPatch, py = P.H / m5img::kPatch, n = px * py, n4 = n / 4, RC = TC;
+        uint8_t *a0 = lend_base, *a0e = (uint8_t*) pxh;
+        uint8_t *a1 = (uint8_t*) pxh + ((size_t(TC) * kFfDense * 2 + 255) & ~size_t(255)), *a1e = lend_base + lend_bytes;
+        bool fit = true;
+        auto take = [&](size_t bytes) -> void* {
+            bytes = (bytes + 255) & ~size_t(255);
+            if (a0 + bytes <= a0e) { void* p = a0; a0 += bytes; return p; }
+            if (a1 + bytes <= a1e) { void* p = a1; a1 += bytes; return p; }
+            fit = false;
+            return nullptr;
+        };
+        float* x = (float*) take(size_t(n) * kVD * 4);
+        float* qkv = (float*) take(size_t(n) * 3 * kVD * 4);
+        __half* q16 = (__half*) take(size_t(n) * kVD * 2);
+        __half* k16 = (__half*) take(size_t(n) * kVD * 2);
+        __half* v16 = (__half*) take(size_t(n) * kVD * 2);
+        float* att = (float*) take(size_t(n) * kVD * 4);
+        float* tmp = (float*) take(size_t(RC) * 2 * kVF * 4);
+        float* hb = (float*) take(size_t(RC) * kVF * 4);
+        float* pt = (float*) take(size_t(n) * m5img::kPatchKPad * 4);
+        __half* wb[2] = {(__half*) take(kVLayer * 2), (__half*) take(kVLayer * 2)};
+        if (!fit) { err = "the picture (" + std::to_string(n) + " patches) does not fit the prompt path's work area"; return false; }
+        const auto t0 = std::chrono::steady_clock::now();
+        split_in = nullptr;
+        CK(hipMemcpyAsync(pt, P.patches.data(), P.patches.size() * 4, hipMemcpyHostToDevice, sm));
+        auto copy = [&](int s) {
+            CK(hipMemcpyAsync(wb[s % 2], vh + voff[s], (voff[s + 1] - voff[s]) * 2, hipMemcpyHostToDevice, vs));
+            CK(hipEventRecord(ev_vcopy[s % 2], vs));
+        };
+        copy(0);
+        for (int s = 0; s <= kVL + 1; ++s) {
+            if (s + 1 <= kVL + 1) {
+                if (s >= 1) CK(hipStreamWaitEvent(vs, ev_vdone[(s + 1) % 2], 0));   // (stage s - 1 has read that buffer)
+                copy(s + 1);
+            }
+            CK(hipStreamWaitEvent(sm, ev_vcopy[s % 2], 0));
+            const __half* w = wb[s % 2];
+            if (s == 0) {
+                vgemm(W16{w, kVD, m5img::kPatchKPad}, pt, nullptr, n, x, kVD, 0);
+                k_v_rms<<<n, 256, 0, sm>>>(x, vnorm);
+            } else if (s <= kVL) {
+                const int l = s - 1;
+                const __half *wqkv = w, *wo = wqkv + size_t(3 * kVD) * kVD, *w13 = wo + size_t(kVD) * kVD, *w2 = w13 + size_t(2 * kVF) * kVD;
+                vgemm(W16{wqkv, 3 * kVD, kVD}, x, vnorm + size_t(kVD) * (1 + 2 * l), n, qkv, 3 * kVD, 0);
+                k_v_rope<<<n, 256, 0, sm>>>(qkv, px, 10000.f, q16, k16, v16);
+                k_v_att<<<dim3((n + 63) / 64, kVH), 128, 0, sm>>>(q16, k16, v16, n, att);
+                vgemm(W16{wo, kVD, kVD}, att, nullptr, n, x, kVD, 1);
+                for (int r = 0; r < n; r += RC) {
+                    const int T = std::min(RC, n - r);
+                    vgemm(W16{w13, 2 * kVF, kVD}, x + size_t(r) * kVD, vnorm + size_t(kVD) * (2 + 2 * l), T, tmp, 2 * kVF, 0);
+                    k_v_silu_mul<<<T, 256, 0, sm>>>(tmp, hb);
+                    vgemm(W16{w2, kVD, kVF}, hb, nullptr, T, x + size_t(r) * kVD, kVD, 1);
+                }
+            } else {
+                k_v_rms<<<n, 256, 0, sm>>>(x, vnorm + size_t(kVD) * (1 + 2 * kVL));
+                float *mi = qkv, *mo = att, *a = x, *rows = qkv;
+                k_v_merge<<<n4, 256, 0, sm>>>(x, px, mi);
+                vgemm(W16{w, kVD, 4 * kVD}, mi, nullptr, n4, mo, kVD, 0);
+                vgemm(W16{w + size_t(kVD) * 4 * kVD, kVOut, kVD}, mo, nullptr, n4, a, kVOut, 0);
+                k_v_gelu<<<unsigned((size_t(n4) * kVOut + 255) / 256), 256, 0, sm>>>(a, size_t(n4) * kVOut);
+                vgemm(W16{w + size_t(kVD) * 4 * kVD + size_t(kVOut) * kVD, kVOut, kVOut}, a, nullptr, n4, rows, kVOut, 0);
+                out.resize(size_t(n4) * kVOut);
+                CK(hipMemcpyAsync(out.data(), rows, out.size() * 4, hipMemcpyDeviceToHost, sm));
+            }
+            CK(hipEventRecord(ev_vdone[s % 2], sm));
+        }
+        CK(hipStreamSynchronize(sm));
+        std::fprintf(stderr, "strata-mistral5: picture %dx%d (%d patches, %d rows) read in %.0f ms\n", P.W, P.H, n, n4,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return true;
     }
     // the prompt's tokens one writing step each
     void feed(const std::vector<int>& toks, const std::function<void()>& after_each = nullptr) {
@@ -2603,7 +2779,8 @@ struct Model {
 
 int main(int argc, char** argv) {
     setenv("GPU_MAX_HW_QUEUES", "2", 0);
-    std::string path, ids_s, top_path, logits_path, prof_in, prof_out;
+    std::string path, ids_s, top_path, logits_path, prof_in, prof_out, rows_path, image_path, dump_rows;
+    bool vision_on = false;
     int n_new = 0, ctx = 4096;
     bool serve_mode = false;
     std::vector<int> eos_ids = {2};   // </s>
@@ -2621,6 +2798,7 @@ int main(int argc, char** argv) {
         else if (a == "--top") top_path = next();
         else if (a == "--logits") logits_path = next();
         else if (a == "--max-ctx" || a == "--max-context") ctx = std::stoi(next());
+        else if (a == "--rows") rows_path = next();
         else if (a == "--serve") serve_mode = true;
         else if (a == "--expert-profile") prof_in = next();
         else if (a == "--expert-profile-save") prof_out = next();
@@ -2628,7 +2806,9 @@ int main(int argc, char** argv) {
             eos_ids.clear();
             std::stringstream es(next());
             for (std::string v; std::getline(es, v, ',');) eos_ids.push_back(std::stoi(v));
-        } else if (a == "--vision") {}
+        } else if (a == "--vision") { vision_on = true; if (i + 1 < argc && argv[i + 1][0] != '-') ++i; }
+        else if (a == "--image") image_path = next();
+        else if (a == "--dump-rows") dump_rows = next();
         else if (a == "--vram-reserve-mib") next();
         else { std::fprintf(stderr, "usage: strata-mistral5 --model DIR --ids 1,2,3|@FILE [--new N] [--top FILE] [--logits FILE] [--max-ctx N] [--expert-profile FILE] [--expert-profile-save FILE] [--serve]\n"); return 2; }
     }
@@ -2647,6 +2827,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-mistral5: %.1f GB on the card in %.1f s, %.2f GB free; K/V for %d positions %.2f GB\n", m.loaded / 1e9,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), fr / 1e9, ctx, m.kv_bytes / 1e9);
     }
+    if (vision_on || !image_path.empty()) m.vision_load();
     if (serve_mode) return serve(m, eos_ids, m.TC);
     std::vector<float> lg(m.vocab);
     FILE* lf = logits_path.empty() ? nullptr : std::fopen(logits_path.c_str(), "wb");
@@ -2663,6 +2844,34 @@ int main(int argc, char** argv) {
         std::partial_sort(o.begin(), o.begin() + 5, o.end(), [&](int a, int b) { return lg[a] > lg[b]; });
         for (int j = 0; j < 5; ++j) std::fprintf(top, "%d:%.5f%s", o[j], lg[o[j]] - lse, j < 4 ? " " : "\n");
     };
+    if (!image_path.empty()) {   // (a check: one picture read by the engine for the prompt's [IMG] tokens)
+        m5img::Prepared P;
+        std::string err;
+        std::vector<float> rv;
+        if (!m5img::prepare_file(image_path, P, err) || !m.vision_encode(P, rv, err)) { std::fprintf(stderr, "strata-mistral5: %s\n", err.c_str()); return 1; }
+        if (!dump_rows.empty()) { FILE* f = std::fopen(dump_rows.c_str(), "wb"); std::fwrite(rv.data(), 4, rv.size(), f); std::fclose(f); }
+        std::vector<int> map(ids.size(), -1);
+        int r = 0;
+        for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10) map[i] = r++;
+        if (size_t(r) * kD != rv.size()) { std::fprintf(stderr, "strata-mistral5: %d picture tokens, %zu rows\n", r, rv.size() / kD); return 1; }
+        m.set_images(rv, map);
+    }
+    if (!rows_path.empty()) {   // (a check: picture rows from a file for the prompt's [IMG] tokens, in order)
+        std::vector<float> rv;
+        {
+            std::ifstream g(rows_path, std::ios::binary | std::ios::ate);
+            const size_t n = size_t(g.tellg()) / 4;
+            g.seekg(0);
+            rv.resize(n);
+            g.read((char*) rv.data(), n * 4);
+        }
+        std::vector<int> map(ids.size(), -1);
+        int r = 0;
+        for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == 10) map[i] = r++;
+        if (size_t(r) * 3072 != rv.size()) { std::fprintf(stderr, "strata-mistral5: %d picture tokens, %zu rows in %s\n", r, rv.size() / 3072, rows_path.c_str()); return 1; }
+        m.set_images(rv, map);
+        std::fprintf(stderr, "strata-mistral5: %d picture rows from %s\n", r, rows_path.c_str());
+    }
     const auto t1 = std::chrono::steady_clock::now();
     if (std::getenv("M5_TOKWISE")) m.feed(ids, [&]() { if (lf || top) write_top(); });
     else if (lf || top) m.prefill(ids, [&](int) { write_top(); });

@@ -528,6 +528,14 @@ __global__ void k_pf_embed(const uint16_t* table, const int* ids, float* S) {   
         s[i] = v; s[kD + i] = v; s[2 * kD + i] = v;
     }
 }
+// picture rows in place of their tokens' rows: row map[t] (when >= 0) of rows into all three streams of S row t; grid T
+__global__ void k_pf_rows(float* S, const int* map, const float* rows) {
+    const int t = blockIdx.x, r = map[t];
+    if (r < 0) return;
+    float* s = S + size_t(t) * 3 * kD;
+    const float* src = rows + size_t(r) * kD;
+    for (int i = threadIdx.x; i < kD; i += 256) { const float v = src[i]; s[i] = v; s[kD + i] = v; s[2 * kD + i] = v; }
+}
 // y[t][r] = W[r] . x[t] for bf16 W (rows, K); a warp a row, grid (rows / 8, T)
 __global__ void __launch_bounds__(256) k_pf_mvb(const uint16_t* W, const float* x, int rows, int K, float* y) {
     const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, t = blockIdx.y;

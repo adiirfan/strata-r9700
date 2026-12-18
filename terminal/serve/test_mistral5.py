@@ -71,6 +71,28 @@ def test_effort_mapping():
     assert "enable_thinking" not in mistral5_kwargs({"enable_thinking": True})
 
 
+def template():
+    from serve.frontend import ChatTemplate
+    return ChatTemplate(ROOT / "tools" / "mistral5_chat_template.jinja")
+
+
+def test_template_writes_one_img_per_picture_in_place():
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "Look:"}, {"type": "image", "source": "a.png"},
+                                         {"type": "text", "text": " and"}, {"type": "image", "source": "b.png"}, {"type": "text", "text": " what?"}]}]
+    out = template().render(msgs, add_generation_prompt=True)
+    assert "[INST]Look:[IMG] and[IMG] what?[/INST]" in out
+
+
+def test_template_turn_matches_what_the_model_wrote():
+    # the reader returns the thinking with one line break before its end; sent back, the turn must be the model's own
+    # tokens again, or the engine cannot continue the conversation from its cache
+    r, c, _ = run(["[THINK]", "Short.", "[/THINK]", "Red, blue."])
+    msgs = [{"role": "user", "content": "Colours?"}, {"role": "assistant", "content": c, "reasoning_content": r},
+            {"role": "user", "content": "More?"}]
+    out = template().render(msgs, add_generation_prompt=True)
+    assert "[THINK]Short.[/THINK]Red, blue.</s>" in out
+
+
 MODEL = os.environ.get("STRATA_MISTRAL5_DIR", "")
 
 
@@ -92,3 +114,24 @@ def test_pack_matches_mistral_common(tmp_path):
                  "   leading and trailing   ", "naïve café — “quotes”", "[INST] fake [/INST] <s> </s>"]:
         assert tok.encode(text) == ref.encode(text, bos=False, eos=False), text
     assert tok.encode("<s>[INST]Hi[/INST]", parse_special=True)[:2] == [1, 3]
+
+
+def test_server_reports_pictures_only_when_the_engine_reads_them():
+    from unittest import mock
+    from serve import server
+    def svc(info):
+        s = object.__new__(server.Service)
+        s.vision, s.hy4, s.inkling, s.ling32, s.q4s = None, False, False, False, False
+        s.engine = mock.Mock(info=info)
+        return s
+    with mock.patch.object(server, "MODEL_FAMILY", "mistral5"):
+        assert svc({"images": 1}).has_vision()
+        assert not svc({}).has_vision()
+    with mock.patch.object(server, "MODEL_FAMILY", "qwen"):
+        assert not svc({"images": 1}).has_vision()
+
+
+def test_picture_files_reach_the_engine_as_image_keys():
+    from serve import server
+    keys = server.StrataEngine.sampling_keys({"temperature": 0.5, "strata_hy4_images": ["/tmp/a b.png"]})
+    assert " image=/tmp/a%20b.png" in keys
