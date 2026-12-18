@@ -1065,6 +1065,59 @@ _Pragma("unroll") \
     }
 }
 #undef M5_SEQ2_FETCH
+// k_ix_score for prompt rows on the matrix units: block (x, y) scores queries q0 = 16 y .. of the group (g rows, first at
+// position p0) against keys 512 x .. 512 x + 511; warp w its 16-key steps 4w .. 4w + 3. Per head the 16 x 16 dot products
+// come from fp16 keys times the queries' fp16 hi half (and, LO, the lo half: near the fp32 sums), then relu, times the
+// head's weight, summed over heads as k_ix_score does. Keys past a query's own count get scores nothing reads.
+template <bool LO>
+__global__ void __launch_bounds__(256) k_ix_score_mma(const float* qi, const float* wi, const __half* KI, int p0, int g, float* sc, int ld) {
+    constexpr int QD = kIxH * kIxD;
+    __shared__ __align__(16) _Float16 qh[16][QD + 8], ql[LO ? 16 : 1][QD + 8];
+    __shared__ float ws[16][kIxH];
+    const int q0 = blockIdx.y * 16, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, gg = lane >> 4;
+    const int qn = min(16, g - q0), nmax = p0 + q0 + qn;   // (the block's last query reads keys 0 .. nmax - 1)
+    const int kbase = blockIdx.x * 512;
+    if (nmax <= kTopKeys || kbase >= nmax) return;
+    for (int i = tid; i < 16 * QD; i += 256) {
+        const int r = i / QD, c = i % QD;
+        const float v = r < qn ? qi[size_t(q0 + r) * QD + c] : 0.f;
+        const _Float16 hi = (_Float16) v;
+        qh[r][c] = hi;
+        if constexpr (LO) ql[r][c] = (_Float16) (v - (float) hi);
+    }
+    if (tid < 16 * kIxH) {
+        const int r = tid / kIxH, h = tid % kIxH;
+        ws[r][h] = r < qn ? wi[(q0 + r) * kIxH + h] * rsqrtf(float(kIxD)) * rsqrtf(float(kIxH)) : 0.f;
+    }
+    __syncthreads();
+    for (int kt = 0; kt < 4; ++kt) {
+        const int k0 = kbase + (w * 4 + kt) * 16;
+        if (k0 >= nmax) break;
+        const uint4* kr = (const uint4*) (KI + size_t(min(k0 + l16, nmax - 1)) * kIxD);
+        pf_v8h kb[kIxD / 16];
+#pragma unroll
+        for (int st = 0; st < kIxD / 16; ++st) kb[st] = __builtin_bit_cast(pf_v8h, kr[st * 2 + gg]);
+        float sv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int h = 0; h < kIxH; ++h) {
+            pf_v8f acc = pf_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int st = 0; st < kIxD / 16; ++st) {
+                acc = pf_wmma(*(const pf_v8h*) &qh[l16][h * kIxD + st * 16 + gg * 8], kb[st], acc);
+                if constexpr (LO) acc = pf_wmma(*(const pf_v8h*) &ql[l16][h * kIxD + st * 16 + gg * 8], kb[st], acc);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sv[i] += fmaxf(acc[i], 0.f) * ws[gg * 8 + i][h];
+        }
+        // (sv[i]: query gg * 8 + i, key k0 + l16)
+        if (k0 + l16 < nmax)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (gg * 8 + i < qn) sc[size_t(q0 + gg * 8 + i) * ld + k0 + l16] = sv[i];
+    }
+}
+// (M5_IX_MMA: the prompt's indexer scores on the matrix units, 2 with the queries' lo half (default), 1 without, 0 off)
+inline int ix_mma() { static const int m = std::getenv("M5_IX_MMA") ? std::atoi(std::getenv("M5_IX_MMA")) : 2; return m; }
 // (M5_GDP_RPT: state rows a thread in the walk, 1, 2 or 4; default 4. 1 is the first kernel)
 inline int gdp_rpt() { static const int r = std::getenv("M5_GDP_RPT") ? std::atoi(std::getenv("M5_GDP_RPT")) : 4; return r; }
 // the delta product of a chunk of T tokens: prep (pbuf: room for pmax chunk x head blocks of kPrF) and seq by groups
@@ -1226,13 +1279,37 @@ __global__ void __launch_bounds__(256) k_att_mask(const int* lists, const int* n
     __syncthreads();
     for (int i = threadIdx.x; i < mw; i += 256) mask[size_t(t) * mw + i] = mrow[i];
 }
+// for k_pf_att_blk: which 16-key steps any of block b's QB queries (positions p0 + QB b ..) takes, as bits: word i of
+// row b covers steps 32 i .. 32 i + 31 (keys 512 i ..); a key counts when it is not after its query and its mask bit is
+// set. grid (T + QB - 1) / QB, 256 threads; sw words a row
+template <int QB>
+__global__ void __launch_bounds__(256) k_att_steps(const uint32_t* mask, int mw, int p0, int T, uint32_t* steps, int sw) {
+    const int b = blockIdx.x, t0 = b * QB, last = p0 + min(t0 + QB, T) - 1;
+    for (int i = threadIdx.x; i < sw; i += 256) {
+        uint32_t out = 0;
+        if (i * 512 <= last)
+            for (int q = 0; q < QB && t0 + q < T; ++q) {
+                const int t = t0 + q, pos = p0 + t;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int w = i * 16 + j, k = w * 32;   // (mask word w: keys k .. k + 31)
+                    if (k > pos) break;
+                    uint32_t m = mask[size_t(t) * mw + w];
+                    if (pos - k < 31) m &= (2u << (pos - k)) - 1u;
+                    out |= (m & 0xFFFFu ? 1u : 0u) << (2 * j);
+                    out |= (m >> 16 ? 1u : 0u) << (2 * j + 1);
+                }
+            }
+        steps[size_t(b) * sw + i] = out;
+    }
+}
 // prompt attention, QB query positions a block (warp w: position p0 + t0 + w, its 16 heads the matrix rows, all 256 output
 // dims): the keys 0 .. the block's last position in order, 16 at a time through LDS (shared by the QB queries, V stored
 // transposed); a key counts for a query when it is not after it and, with mask, its bit is set; a 16-key step no query
 // of the block uses is skipped. The same sums as k_pf_att_mma over the same keys, in position order.
 template <int QB>
 __global__ void __launch_bounds__(QB * 32) k_pf_att_blk(const float* qkv, const __half* K, const __half* V, int p0, int T, float* out,
-                                                        const uint32_t* mask, int mw) {
+                                                        const uint32_t* mask, int mw, const uint32_t* steps = nullptr, int sw = 0) {
     const int t0 = blockIdx.x * QB, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15, g = lane >> 4;
     const int t = t0 + w, live = t < T, pos = p0 + t, last = p0 + min(t0 + QB, T) - 1;
     __shared__ __align__(16) _Float16 sk[16][kHd + 8];
@@ -1254,18 +1331,31 @@ __global__ void __launch_bounds__(QB * 32) k_pf_att_blk(const float* qkv, const 
     float m[8], ls[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; ls[i] = 0.f; }
+    // (with steps: only the 16-key steps some query of the block takes, from the bits, in order)
+    const uint32_t* srow = steps ? steps + size_t(blockIdx.x) * sw : nullptr;
+    int si = 0;
+    uint32_t sword = srow ? srow[0] : 0;
     for (int k0 = 0; k0 <= last; k0 += 16) {
+        if (srow) {
+            while (!sword && ++si < sw && si * 512 <= last) sword = srow[si];
+            if (!sword) break;
+            const int bit = __builtin_ctz(sword);
+            sword &= sword - 1u;
+            k0 = (si * 32 + bit) * 16;
+        }
         // this query's 16 keys as bits (causal, then the indexer's choice)
         uint32_t bits = 0;
         if (live && k0 <= pos) {
             bits = pos - k0 >= 15 ? 0xFFFFu : (1u << (pos - k0 + 1)) - 1u;
             if (mask) bits &= mask[size_t(t) * mw + (k0 >> 5)] >> (k0 & 16);
         }
-        if (tid == 0) used = 0;
-        __syncthreads();
-        if (lane == 0 && bits) atomicOr(&used, 1u);
-        __syncthreads();
-        if (!used) continue;   // (no query of the block takes any of these keys)
+        if (!srow) {
+            if (tid == 0) used = 0;
+            __syncthreads();
+            if (lane == 0 && bits) atomicOr(&used, 1u);
+            __syncthreads();
+            if (!used) continue;   // (no query of the block takes any of these keys)
+        }
         for (int j = tid; j < 16 * (kHd / 8); j += QB * 32) {
             const int key = j / (kHd / 8), c = (j % (kHd / 8)) * 8, p = k0 + key;
             uint4 kk = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);

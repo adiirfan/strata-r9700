@@ -1543,7 +1543,7 @@ struct Model {
     int *pids, *pidx, *pslot, *psrc, *ptiles;
     float *pixk = nullptr, *pixx = nullptr, *pixq = nullptr, *pixw = nullptr, *pixs = nullptr;
     int *pixl = nullptr, *pixn = nullptr, ix_group = 0;
-    uint32_t* pmask = nullptr;
+    uint32_t *pmask = nullptr, *psteps = nullptr;
     const uint8_t** pWp;
     uint8_t* stage = nullptr;
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
@@ -1652,6 +1652,7 @@ struct Model {
             f(pixs, size_t(ix_group) * max_ctx);
             i(pixl, size_t(TC) * kTopKeys); i(pixn, TC);
             CK(hipMalloc(&pmask, size_t(TC) * ((max_ctx + 31) / 32) * 4));   // (the choices as bits, for k_pf_att_blk)
+            CK(hipMalloc(&psteps, size_t((TC + 7) / 8) * ((max_ctx + 511) / 512) * 4));   // (and the used key steps)
         }
         CK(hipHostMalloc(&hidx, R * 4, 0)); CK(hipHostMalloc(&hslot, R * 4, 0)); CK(hipHostMalloc(&hsrc, R * 4, 0));
         CK(hipHostMalloc(&htiles, size_t(max_passes) * max_tiles * 4, 0)); CK(hipHostMalloc(&hpos, 8, 0));
@@ -1976,21 +1977,33 @@ struct Model {
                 gemm(b.ix_wq16, pixx, nullptr, T, pixq, kIxH * kIxD);
                 for (int t0 = 0; t0 < T; t0 += ix_group) {
                     const int g = std::min(ix_group, T - t0), nmax = p0 + t0 + g;
-                    k_ix_score<<<dim3((nmax + 255) / 256, g), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH, b.KI, nullptr,
-                                                                            p0 + t0, pixs, max_ctx);
+                    if (ix_mma() == 2)
+                        k_ix_score_mma<true><<<dim3((nmax + 511) / 512, (g + 15) / 16), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH,
+                                                                                                   b.KI, p0 + t0, g, pixs, max_ctx);
+                    else if (ix_mma() == 1)
+                        k_ix_score_mma<false><<<dim3((nmax + 511) / 512, (g + 15) / 16), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH,
+                                                                                                    b.KI, p0 + t0, g, pixs, max_ctx);
+                    else
+                        k_ix_score<<<dim3((nmax + 255) / 256, g), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH, b.KI, nullptr,
+                                                                                p0 + t0, pixs, max_ctx);
                     k_ix_topk<<<g, 1024, 0, sm>>>(pixs, max_ctx, nullptr, p0 + t0, pixl + size_t(t0) * kTopKeys, pixn + t0);
                 }
             }
             mark("att index");
             static const bool att_old = std::getenv("M5_PF_ATT_OLD") != nullptr;   // (a check: the earlier one-key-at-a-time kernel)
-            // (up to M5_ATT_BLK_MAX positions, default 16384: 8 queries a block over the keys in order, the choices as bits;
-            // M5_ATT_BLK_MAX=0: one query a block over its chosen keys)
+            // (up to M5_ATT_BLK_MAX positions, default 16384 (past that the choices spread over most steps and one query a block
+            // wins): 8 queries a block over the keys in order, the choices as bits,
+            // only the 16-key steps the block uses; M5_ATT_BLK_MAX=0: one query a block over its chosen keys)
             static const int blk_max = std::getenv("M5_ATT_BLK_MAX") ? std::atoi(std::getenv("M5_ATT_BLK_MAX")) : 16384;
             if (att_old) k_pf_att<<<T, 256, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
             else if (p0 + T <= blk_max && (!sparse || pmask)) {
-                const int mw = (p0 + T + 31) / 32;
-                if (sparse) k_att_mask<<<T, 256, mw * 4, sm>>>(pixl, pixn, mw, pmask);
-                k_pf_att_blk<8><<<(T + 7) / 8, 256, 0, sm>>>(pqkv, b.K, b.V, p0, T, patt, sparse ? pmask : nullptr, mw);
+                const int mw = (p0 + T + 31) / 32, sw = (p0 + T + 511) / 512;
+                if (sparse) {
+                    k_att_mask<<<T, 256, mw * 4, sm>>>(pixl, pixn, mw, pmask);
+                    k_att_steps<8><<<(T + 7) / 8, 256, 0, sm>>>(pmask, mw, p0, T, psteps, sw);
+                }
+                k_pf_att_blk<8><<<(T + 7) / 8, 256, 0, sm>>>(pqkv, b.K, b.V, p0, T, patt, sparse ? pmask : nullptr, mw,
+                                                             sparse ? psteps : nullptr, sw);
             } else k_pf_att_mma<<<T, 64, 0, sm>>>(pqkv, b.K, b.V, p0, patt, sparse ? pixl : nullptr, sparse ? pixn : nullptr);
             mark("att core");
             gemm(b.att_out, patt, nullptr, T, pupd, kD);
