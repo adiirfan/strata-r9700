@@ -57,6 +57,7 @@ constexpr int kConvC = kQd + kKd + kVd, kProj = kConvC + kZd, kDB = kNh + kNh * 
 constexpr int kHq = 16, kHd = 256, kAq = kHq * kHd, kQkv = kAq + 2 * kHd;                      // 4096 4608
 // feed-forwards
 constexpr int kFfDense = 12288, kE = 512, kTop = 10, kLat = 768, kFfE = 4096, kFfSh = 4096;
+constexpr int kNT = 4;   // a checking step's most rows (the word and up to three guesses)
 constexpr float kEps = 1e-5f, kClamp = 16.f, kRScale = 3.16f, kForget = 0.1f;
 // an expert slot (the engine's MXFP4 layout): up q / e, then down q / e
 constexpr size_t kUpQ = size_t(kFfE) * (kLat / 2), kUpE = size_t(kFfE) * (kLat / 32);
@@ -250,12 +251,107 @@ __device__ __forceinline__ void mvb_dev(int bid, const uint16_t* W, const float*
     if (lane == 0) y[r] = acc;
 }
 __global__ void __launch_bounds__(256) k_mvb(const uint16_t* W, const float* x, int rows, int K, float* y) { mvb_dev(blockIdx.x, W, x, rows, K, y); }
+// the checking step's products: NT rows of x (stride ldx) through W read once, into NT rows of y (stride ldy); a warp
+// 4 rows, x rows from memory (cached); x = rmsnorm(x) * nw per row when nw; act 1: the clamped squared ReLU
+template <int NT>
+__global__ void __launch_bounds__(256) k_mv8n(W8 W, const float* __restrict__ x, int ldx, const float* __restrict__ nw, float* y, int ldy,
+                                              int acc_, int act) {
+    constexpr int RPW = 4;
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * RPW, K = W.K, nc = K / 16;
+    if (r0 >= W.rows) return;
+    float rn[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        rn[t] = 1.f;
+        if (nw) {
+            float ss = 0;
+            for (int i = lane * 4; i < K; i += 128) { const float4 v = *(const float4*) (x + size_t(t) * ldx + i); ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
+            rn[t] = rsqrtf(warp_sum(ss) / K + kEps);
+        }
+    }
+    float a[NT][RPW] = {};
+#pragma unroll 2
+    for (int c = lane; c < nc; c += 32) {
+        uint4 w[RPW];
+        float d[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const bool ok = r0 + r < W.rows;
+            w[r] = ok ? *(const uint4*) (W.q + size_t(r0 + r) * K + c * 16) : make_uint4(0, 0, 0, 0);
+            d[r] = ok ? __half2float(W.d[size_t(r0 + r) * (K / 32) + (c >> 1)]) : 0.f;
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float xv[16];
+#pragma unroll
+            for (int j = 0; j < 16; j += 4) *(float4*) (xv + j) = *(const float4*) (x + size_t(t) * ldx + c * 16 + j);
+            if (nw)
+#pragma unroll
+                for (int j = 0; j < 16; ++j) xv[j] *= rn[t] * nw[c * 16 + j];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t ww[4] = {w[r].x, w[r].y, w[r].z, w[r].w};
+                float tt = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) tt += float(int8_t(ww[j] >> (8 * b))) * xv[j * 4 + b];
+                a[t][r] += d[r] * tt;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            float v = warp_sum(a[t][r]);
+            if (act == 1) v = relu2c(v);
+            if (lane == 0 && r0 + r < W.rows) {
+                float* o = y + size_t(t) * ldy + r0 + r;
+                *o = acc_ ? *o + v : v;
+            }
+        }
+}
+// bf16 rows, NT rows of x: a warp a row, 8 rows a block
+template <int NT>
+__global__ void __launch_bounds__(256) k_mvbn(const uint16_t* W, const float* x, int ldx, int rows, int K, float* y, int ldy) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= rows) return;
+    float acc[NT] = {};
+    for (int i = lane * 8; i < K; i += 256) {
+        const uint4 w = *(const uint4*) (W + size_t(r) * K + i);
+        const float wf[8] = {__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u), __uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u),
+                             __uint_as_float(w.z << 16), __uint_as_float(w.z & 0xffff0000u), __uint_as_float(w.w << 16), __uint_as_float(w.w & 0xffff0000u)};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4 x0 = *(const float4*) (x + size_t(t) * ldx + i), x1 = *(const float4*) (x + size_t(t) * ldx + i + 4);
+            acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w + wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) y[size_t(t) * ldy + r] = v;
+    }
+}
 
 __global__ void k_embed(const uint16_t* table, const int* state, float* S) {   // a bf16 row into all three streams
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= kD) return;
     const float v = __uint_as_float(uint32_t(table[size_t(state[1]) * kD + i]) << 16);
     S[i] = v; S[kD + i] = v; S[2 * kD + i] = v;
+}
+// the checking step's rows: token toks[t] into the three streams of row t; grid (kD / 256, n)
+__global__ void k_embed_n(const uint16_t* table, const int* toks, float* S) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (i >= kD) return;
+    const float v = __uint_as_float(uint32_t(table[size_t(toks[t]) * kD + i]) << 16);
+    float* r = S + size_t(t) * 3 * kD;
+    r[i] = v; r[kD + i] = v; r[2 * kD + i] = v;
+}
+// row t's position for the per-row kernels: vst[2 t] = state[0] + t
+__global__ void k_vstate(const int* state, int* vst, int n) {
+    if (threadIdx.x < n) { vst[2 * threadIdx.x] = state[0] + threadIdx.x; vst[2 * threadIdx.x + 1] = 0; }
 }
 // out = rmsnorm(sum_i f[i] S_i) * nw (and a second read when f2); one block of 1024 threads
 // (grid T: row t of S [T][3][kD] into row t of out)
@@ -290,6 +386,10 @@ __global__ void __launch_bounds__(1024) k_read(const float* S, const float* f, c
 __global__ void __launch_bounds__(1024) k_write_read(float* S, const float* u, const float* wr, const float* ret, const float* f,
                                                      const float* nw, float* out, const float* f2, const float* nw2, float* out2) {
     __shared__ float red[32];
+    S += size_t(blockIdx.x) * 3 * kD;   // (grid n: row blockIdx.x)
+    u += size_t(blockIdx.x) * kD;
+    out += size_t(blockIdx.x) * kD;
+    if (out2) out2 += size_t(blockIdx.x) * kD;
     float s0[3], s1[3], s2[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -578,14 +678,14 @@ __global__ void __launch_bounds__(1024) k_ix_topk(const float* sc, int ld, const
 
 // hybrid: the card and the CPU meet in mapped host memory: the router posts the layer's latent input and choice and
 // raises in_seq; the CPU computes the experts the card does not hold into y and raises out_seq; k_moe_combine waits.
-struct HyShared {
-    float x[kLat];
-    float y[kLat];
-    int idx[kTop];
-    float w[kTop];
+struct HyShared {   // (kNT rows: a checking step posts its rows at once; rows says how many)
+    float x[kNT][kLat];
+    float y[kNT][kLat];
+    int idx[kNT][kTop];
+    float w[kNT][kTop];
+    uint32_t rows, has_row[kNT];
     alignas(128) uint32_t in_seq;
     alignas(128) uint32_t out_seq;
-    uint32_t has;
 };
 
 // router: logits = R . xs (R bf16, 512 rows), one warp a row, 4 rows a block. The last block to finish picks the top
@@ -593,7 +693,7 @@ struct HyShared {
 // each one's card slot (-1: the CPU's), and posts the latent input and the choice for the CPU.
 __global__ void __launch_bounds__(128) k_router(const float* xsc, const uint16_t* R, const float* rb, const float* lat,
                                                 float* logits, int* idx, float* wts, const int* slot, int* ridx,
-                                                unsigned* done, HyShared* S, uint32_t* ctr) {
+                                                unsigned* done, HyShared* S, uint32_t* ctr, int row = 0, int post = 1) {
     __shared__ float xs[kD];
     __shared__ bool last;
     for (int i = threadIdx.x; i < kD; i += 128) xs[i] = xsc[i];
@@ -660,13 +760,14 @@ __global__ void __launch_bounds__(128) k_router(const float* xsc, const uint16_t
         idx[k] = e;
         wts[k] = w;
         ridx[k] = slot[e];
-        if (S) { S->idx[k] = e; S->w[k] = w; }
+        if (S) { S->idx[row][k] = e; S->w[row][k] = w; }
     }
-    if (S) for (int i = threadIdx.x; i < kLat; i += 128) S->x[i] = lat[i];
+    if (S) for (int i = threadIdx.x; i < kLat; i += 128) S->x[row][i] = lat[i];
     __syncthreads();
     if (threadIdx.x == 0) {
         *done = 0;
-        if (S) {
+        if (S && post) {   // (the last row posts them all)
+            S->rows = row + 1;
             __threadfence_system();
             const uint32_t s = *ctr + 1;
             *ctr = s;
@@ -737,6 +838,11 @@ __device__ __forceinline__ void moe_up_dev(int bid, const float* lat, const uint
 __global__ void __launch_bounds__(256) k_moe_up2(const float* lat, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* act) {
     moe_up_dev(blockIdx.x, lat, slots, slots2, n1, ridx, act);
 }
+// the checking step's rows (grid y)
+__global__ void __launch_bounds__(256) k_moe_up2n(const float* lat, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* act) {
+    const int t = blockIdx.y;
+    moe_up_dev(blockIdx.x, lat + t * kLat, slots, slots2, n1, ridx + t * kTop, act + size_t(t) * kTop * kFfE);
+}
 // y[k][r] = down_k . act_k: a warp 4 rows, two at a time, lane blocks lane + 32 i (a row is 128 blocks), the padded x;
 // grid (kLat / 32, kTop)
 __device__ __forceinline__ void moe_down_dev(int bx, int by, const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
@@ -778,6 +884,10 @@ __device__ __forceinline__ void moe_down_dev(int bx, int by, const float* act, c
 __global__ void __launch_bounds__(256) k_moe_down2(const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
     moe_down_dev(blockIdx.x, blockIdx.y, act, slots, slots2, n1, ridx, y);
 }
+__global__ void __launch_bounds__(256) k_moe_down2n(const float* act, const uint8_t* slots, const uint8_t* slots2, int n1, const int* ridx, float* y) {
+    const int t = blockIdx.z;
+    moe_down_dev(blockIdx.x, blockIdx.y, act + size_t(t) * kTop * kFfE, slots, slots2, n1, ridx + t * kTop, y + size_t(t) * kTop * kLat);
+}
 // ---- independent products in one launch (each launch costs the card a few microseconds of idle time): the first
 // nblk blocks do one product, the rest the other
 template <int RPW, int NCL>   // the delta product's proj (Q8) and its decay / beta rows (bf16), both from x
@@ -818,13 +928,18 @@ __global__ void __launch_bounds__(256) k_moe_down(const float* act, const uint8_
 __global__ void __launch_bounds__(256) k_moe_combine(float* out, const float* y, const int* ridx, const float* wts,
                                                      HyShared* S, const uint32_t* ctr) {
     __shared__ uint32_t has;
+    const int row = blockIdx.y;   // (grid y: the checking step's rows)
+    out += size_t(row) * kLat;
+    y += size_t(row) * kTop * kLat;
+    ridx += row * kTop;
+    wts += row * kTop;
     if (threadIdx.x == 0) {
         has = 0;
         if (S) {
             const uint32_t s = *ctr;
             while (*(volatile uint32_t*) &S->out_seq < s) __builtin_amdgcn_s_sleep(1);
             __threadfence_system();
-            has = *(volatile uint32_t*) &S->has;
+            has = *(volatile uint32_t*) &S->has_row[row];
         }
     }
     __syncthreads();
@@ -833,7 +948,7 @@ __global__ void __launch_bounds__(256) k_moe_combine(float* out, const float* y,
     float t = 0;
 #pragma unroll
     for (int k = 0; k < kTop; ++k) if (ridx[k] >= 0) t += wts[k] * y[k * kLat + i];
-    if (has) t += ((volatile float*) S->y)[i];
+    if (has) t += ((volatile float*) S->y[row])[i];
     out[i] = t;
 }
 
@@ -874,6 +989,62 @@ __global__ void __launch_bounds__(1024) k_argmax64(const float* lg, int n, int* 
     *done = 0;
 }
 
+// the draft head's input: [rmsnorm(embed(word)) * ne, rmsnorm(x) * nh]; the word is the next one (state[1]) unless
+// force[0] (reading a prompt word by word: the prompt's own next word); its position is the step's (state[0] - 1)
+__global__ void __launch_bounds__(1024) k_mtp_in(const uint16_t* table, const int* state, const int* force, const float* x,
+                                                 const float* ne, const float* nh, float* cat, int* mstate) {
+    __shared__ float red[32];
+    const int tok = force[0] ? force[1] : state[1];
+    float e[3], h[3], se = 0, sh = 0;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        e[j] = __uint_as_float(uint32_t(table[size_t(tok) * kD + i]) << 16);
+        h[j] = x[i];
+        se += e[j] * e[j];
+        sh += h[j] * h[j];
+    }
+    const float re = rsqrtf(block_sum(se, red) / kD + kEps);
+    __syncthreads();
+    const float rh = rsqrtf(block_sum(sh, red) / kD + kEps);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        cat[i] = e[j] * re * ne[i];
+        cat[kD + i] = h[j] * rh * nh[i];
+    }
+    if (threadIdx.x == 0) { mstate[0] = state[0] - 1; mstate[1] = tok; }
+}
+
+// the draft head's input for rows: row j = [rmsnorm(embed(toks[j])) * ne, rmsnorm(hid row j) * nh]; its first position
+// posp[0] + off into mstate[0], toks[0] into mstate[1]; grid rows, 1024 threads
+__global__ void __launch_bounds__(1024) k_mtp_in_n(const uint16_t* table, const int* toks, const float* hid, const float* ne, const float* nh,
+                                                   float* cat, const int* posp, int off, int* mstate) {
+    __shared__ float red[32];
+    const int r = blockIdx.x, tok = toks[r];
+    hid += size_t(r) * kD;
+    cat += size_t(r) * 2 * kD;
+    float e[3], h[3], se = 0, sh = 0;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        e[j] = __uint_as_float(uint32_t(table[size_t(tok) * kD + i]) << 16);
+        h[j] = hid[i];
+        se += e[j] * e[j];
+        sh += h[j] * h[j];
+    }
+    const float re = rsqrtf(block_sum(se, red) / kD + kEps);
+    __syncthreads();
+    const float rh = rsqrtf(block_sum(sh, red) / kD + kEps);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = threadIdx.x + j * 1024;
+        cat[i] = e[j] * re * ne[i];
+        cat[kD + i] = h[j] * rh * nh[i];
+    }
+    if (r == 0 && threadIdx.x == 0) { mstate[0] = posp[0] + off; mstate[1] = tok; }
+}
+
 #include "m5_prefill.cuh"
 
 // ---------------------------------------------------------------------------------------------------- the model
@@ -909,12 +1080,26 @@ struct Block {
     int n_lend = 0;
     int* slot = nullptr;
     std::vector<int> slot_h;
+    std::string pre_e;                // its experts' tensor names: <pre_e><e>.w1.weight ...
+    float* snap = nullptr;            // the checking step: the delta-product state after each row but the last (to go back)
 };
 
 struct Model {
     std::unique_ptr<m5st::Files> st;
     std::vector<Block> B;
     int n_moe = 0;
+    // the draft head (M5_MTP=1): one more block at the end of B (B[nmain]), one stream, its own K/V; it guesses the word
+    // after the next from the next word and the last hidden state (x before the head)
+    int nmain = 0;
+    Block* mtp = nullptr;
+    W8 mtp_lin{};
+    const float *mtp_ne = nullptr, *mtp_nh = nullptr, *mtp_norm = nullptr;
+    float *mS = nullptr, *mcat = nullptr, *mlogits = nullptr;
+    int *mstate = nullptr, *mforce = nullptr, *host_mstate = nullptr;
+    float* xh = nullptr;   // the hidden rows the draft head reads (copied from x)
+    int *vst = nullptr, *vout = nullptr, *vtok = nullptr, *mtok = nullptr, *mctl = nullptr, *hv = nullptr;
+    static constexpr size_t kSnapN = size_t(kNh) * kDv * kDk + size_t(kConvC) * 3;   // a delta-product block's state + conv state
+    static bool mtp_on() { static const bool on = std::getenv("M5_MTP") && std::atoi(std::getenv("M5_MTP")) > 0; return on; }
     const uint16_t* embed = nullptr;  // bf16 token table, pinned host memory the card reads a row of
     const float* out_norm = nullptr;
     float* readout = nullptr;         // the final read's factors
@@ -940,7 +1125,7 @@ struct Model {
     HyShared *hy_s = nullptr, *hy_s_dev = nullptr;
     uint32_t* hy_ctr = nullptr;
     uint32_t hy_seq = 0;
-    size_t hy_cpu = 0, hy_card = 0;
+    size_t hy_cpu = 0, hy_card = 0, hy_cpu_unique = 0;
     double hy_t_wait = 0, hy_t_cpu = 0;
 
     // ---- loading
@@ -1053,13 +1238,24 @@ struct Model {
             else if ((c == '-' || c == 'E') && !B.empty() && !B.back().ffn) { B.back().ffn = c; B.back().sf = c == 'E' ? B.back().sm : i; if (c == 'E') B.back().moe = n_moe++; }
             else { std::fprintf(stderr, "strata-mistral5: unexpected %c at %d of the layer pattern\n", c, i); std::exit(1); }
         }
+        nmain = int(B.size());
+        if (mtp_on()) {
+            Block b;
+            b.mixer = '*';
+            b.ffn = 'E';
+            b.moe = n_moe++;
+            B.push_back(b);
+        }
         vocab = int(st->need("output.weight").shape[0]);
         CK(hipStreamCreate(&sm));
         m5_cpu::init(std::getenv("M5_CPU_THREADS") ? std::atoi(std::getenv("M5_CPU_THREADS")) : 0);
         for (Block& b : B) {
-            const std::string m = "layers." + std::to_string(b.sm) + ".", f = "layers." + std::to_string(b.sf) + ".";
+            const bool is_mtp = &b - B.data() >= nmain;
+            const std::string m = is_mtp ? "mtp_layers.0." : "layers." + std::to_string(b.sm) + ".", f = is_mtp ? m : "layers." + std::to_string(b.sf) + ".";
+            b.pre_e = f + "experts.";
             std::vector<float> fac(21, 0.f);
-            for (int i = 0; i < 3; ++i) {
+            if (is_mtp) for (int i = 0; i < 21; i += 3) fac[i] = 1.f;   // (one stream: read it, add to it, keep it)
+            else for (int i = 0; i < 3; ++i) {
                 fac[i] = sigmoid_h(read_logit(m + "attention_connection.reader.read_logit", i));
                 fac[3 + i] = 2 * sigmoid_h(read_logit(m + "attention_connection.writer.write_logit", i));
                 fac[6 + i] = 1 - kForget * sigmoid_h(-read_logit(m + "attention_connection.writer.discount.retention_logit", i));
@@ -1145,17 +1341,36 @@ struct Model {
             CK(hipMalloc(&readout, 12));
             CK(hipMemcpy(readout, r.data(), 12, hipMemcpyHostToDevice));
         }
+        if (mtp_on()) {
+            mtp = &B[nmain];
+            mtp_lin = up_q8({"mtp_linear.weight"}, 2 * kD);
+            mtp_ne = up_f32("mtp_norm_e.weight");
+            mtp_nh = up_f32("mtp_norm_h.weight");
+            mtp_norm = up_f32("mtp_norm.weight");
+            CK(hipMalloc(&mS, kNT * 3 * kD * 4)); CK(hipMemset(mS, 0, kNT * 3 * kD * 4));
+            CK(hipMalloc(&mcat, kNT * 2 * kD * 4));
+            CK(hipMalloc(&xh, kNT * kD * 4));
+            CK(hipMalloc(&vst, 2 * kNT * 4)); CK(hipMalloc(&vout, 2 * kNT * 4)); CK(hipMalloc(&vtok, kNT * 4)); CK(hipMalloc(&mtok, kNT * 4)); CK(hipMalloc(&mctl, 8));
+            CK(hipMemset(vtok, 0, kNT * 4));
+            CK(hipHostMalloc(&hv, 64 * 4, 0));
+            for (Block& b : B)
+                if (b.mixer == 'M') { CK(hipMalloc(&b.snap, size_t(kNT - 1) * kSnapN * 4)); kv_bytes += size_t(kNT - 1) * kSnapN * 4; }
+            CK(hipMalloc(&mstate, 8)); CK(hipMemset(mstate, 0, 8));
+            CK(hipMalloc(&mforce, 8)); CK(hipMemset(mforce, 0, 8));
+            CK(hipHostMalloc(&host_mstate, 8, 0));
+        }
         head = up_q8({"output.weight"}, kD);
         st->forget(st->need("output.weight"));
         auto f = [&](float*& p, size_t n) { CK(hipMalloc(&p, n * 4)); };
-        f(S, 3 * kD); f(x, kD); f(xsc, kD); f(proj, kProj); f(db, kDB); f(y, kAq); f(upd, kD); f(upd2, kD); f(qkv, kQkv);
-        f(att, kAq); f(part, size_t(kHq) * kAttnChunks * kAPart); f(hid, kFfDense); f(logits, vocab); f(rl, kE); f(wts, kTop);
-        f(lat, kLat); f(laty, kLat); f(act, size_t(kTop) * kFfE); f(ye, size_t(kTop) * kLat);
-        CK(hipMalloc(&idx, kTop * 4)); CK(hipMalloc(&ridx, kTop * 4));
+        const int R = mtp ? kNT : 1;   // (rows: a checking step's)
+        f(S, R * 3 * kD); f(x, R * kD); f(xsc, R * kD); f(proj, R * kProj); f(db, R * kDB); f(y, R * kAq); f(upd, R * kD); f(upd2, kD); f(qkv, R * kQkv);
+        f(att, R * kAq); f(part, size_t(kHq) * kAttnChunks * kAPart); f(hid, R * kFfDense); f(logits, size_t(R) * vocab); if (mtp) f(mlogits, vocab); f(rl, kE); f(wts, R * kTop);
+        f(lat, R * kLat); f(laty, R * kLat); f(act, size_t(R) * kTop * kFfE); f(ye, size_t(R) * kTop * kLat);
+        CK(hipMalloc(&idx, R * kTop * 4)); CK(hipMalloc(&ridx, R * kTop * 4));
         ix_on = max_ctx > kTopKeys;
         if (ix_on) {
-            f(ixk, kIxD); f(ixx, kD); f(ixq, kIxH * kIxD); f(ixw, kIxH); f(ixs, max_ctx);
-            CK(hipMalloc(&ixl, kTopKeys * 4)); CK(hipMalloc(&ixn, 4)); CK(hipMemset(ixn, 0, 4));
+            f(ixk, R * kIxD); f(ixx, R * kD); f(ixq, R * kIxH * kIxD); f(ixw, R * kIxH); f(ixs, max_ctx);
+            CK(hipMalloc(&ixl, size_t(R) * kTopKeys * 4)); CK(hipMalloc(&ixn, R * 4)); CK(hipMemset(ixn, 0, R * 4));
             CK(hipMalloc(&ixw2, sizeof(IxWork))); CK(hipMemset(ixw2, 0, sizeof(IxWork)));
             CK(hipMalloc(&ixcu, size_t(max_ctx) * 4)); CK(hipMalloc(&ixcj, size_t(max_ctx) * 4));
         }
@@ -1195,7 +1410,7 @@ struct Model {
         };
         for (const Block& b : B) {
             if (b.ffn != 'E') continue;
-            const std::string f = "layers." + std::to_string(b.sf) + ".experts.";
+            const std::string f = b.pre_e;
             std::vector<std::thread> th;
             for (int tt = 0; tt < nth; ++tt)
                 th.emplace_back([&, tt] {
@@ -1233,7 +1448,9 @@ struct Model {
         if (!profile_in.empty()) {   // a saved usage profile: each layer starts with its most used experts on the card
             FILE* pf = std::fopen(profile_in.c_str(), "rb");
             std::vector<float> h(size_t(n_moe) * kE);
-            if (pf && std::fread(h.data(), 4, h.size(), pf) == h.size()) {
+            size_t got = pf ? std::fread(h.data(), 4, h.size(), pf) : 0;
+            if (mtp && got == size_t(n_moe - 1) * kE) { std::fill(h.begin() + got, h.end(), 0.f); got = h.size(); }   // (saved without the draft head)
+            if (got == h.size()) {
                 for (int l = 0; l < n_moe; ++l) for (int e = 0; e < kE; ++e) heat[l][e] = h[size_t(l) * kE + e];
                 std::fprintf(stderr, "strata-mistral5: expert usage profile %s\n", profile_in.c_str());
             } else std::fprintf(stderr, "strata-mistral5: could not read the expert profile %s (skipped)\n", profile_in.c_str());
@@ -1303,7 +1520,8 @@ struct Model {
     // the write at the end of block b, with the read for what comes next (the next block's start or the head)
     void write_next(const Block& b, const float* wr, const float* ret) {
         const size_t bi = size_t(&b - B.data());
-        if (bi + 1 < B.size()) {
+        if (&b == mtp) write_then(wr, ret, b.fac, mtp_norm, x, nullptr, nullptr, nullptr);   // (the draft head's output)
+        else if (bi + 1 < size_t(nmain)) {
             const Block& n = B[bi + 1];
             const bool nm = n.ffn == 'E';
             write_then(wr, ret, n.fac, n.attn_norm, x, nm ? n.fac + 9 : nullptr, n.sc_norm, xsc);
@@ -1378,6 +1596,231 @@ struct Model {
     void record_head() {   // (x was read by the last block's write)
         mv(head, x, nullptr, logits);
         k_argmax64<<<64, 1024, 0, sm>>>(logits, vocab, state, best, done2);
+    }
+    // the draft head after the head: in = [norm_e(embed(next word)), norm_h(x)] through mtp_linear into its one stream,
+    // then the block as any other (its own S and position), norm, the shared head; the guess into mstate[1]
+    void record_mtp() {
+        k_mtp_in<<<1, 1024, 0, sm>>>(embed, state, mforce, x, mtp_ne, mtp_nh, mcat, mstate);
+        mv(mtp_lin, mcat, nullptr, mS);
+        float* S0 = S;
+        int* st0 = state;
+        S = mS;
+        state = mstate;
+        k_read<<<1, 1024, 0, sm>>>(S, mtp->fac, mtp->attn_norm, x, mtp->fac + 9, mtp->sc_norm, xsc);
+        record_block(*mtp);
+        mv(head, x, nullptr, mlogits);
+        k_argmax64<<<64, 1024, 0, sm>>>(mlogits, vocab, mstate, best, done2);
+        S = S0;
+        state = st0;
+    }
+    // ---- the checking step: n rows (the word and the guesses) at positions state[0] .. + n - 1 through every block;
+    // the big products read their weights once for all rows, the rest goes row by row
+    void mvn(const W8& W, const float* in, int ldx, const float* nw, float* out, int ldy, int n, int acc = 0, int act = 0) {
+        const int blocks = (W.rows + 31) / 32;
+        switch (n) {
+            case 1: k_mv8n<1><<<blocks, 256, 0, sm>>>(W, in, ldx, nw, out, ldy, acc, act); break;
+            case 2: k_mv8n<2><<<blocks, 256, 0, sm>>>(W, in, ldx, nw, out, ldy, acc, act); break;
+            case 3: k_mv8n<3><<<blocks, 256, 0, sm>>>(W, in, ldx, nw, out, ldy, acc, act); break;
+            default: k_mv8n<4><<<blocks, 256, 0, sm>>>(W, in, ldx, nw, out, ldy, acc, act); break;
+        }
+    }
+    void mvbn(const uint16_t* W, int rows, int K, const float* in, int ldx, float* out, int ldy, int n) {
+        const int blocks = (rows + 7) / 8;
+        switch (n) {
+            case 1: k_mvbn<1><<<blocks, 256, 0, sm>>>(W, in, ldx, rows, K, out, ldy); break;
+            case 2: k_mvbn<2><<<blocks, 256, 0, sm>>>(W, in, ldx, rows, K, out, ldy); break;
+            case 3: k_mvbn<3><<<blocks, 256, 0, sm>>>(W, in, ldx, rows, K, out, ldy); break;
+            default: k_mvbn<4><<<blocks, 256, 0, sm>>>(W, in, ldx, rows, K, out, ldy); break;
+        }
+    }
+    void write_then_n(const float* wr, const float* ret, const float* f, const float* nw, float* o, const float* f2, const float* nw2, float* o2, int n) {
+        k_write_read<<<n, 1024, 0, sm>>>(S, upd, wr, ret, f, nw, o, f2, nw2, o2);
+    }
+    void write_next_n(const Block& b, const float* wr, const float* ret, int n) {
+        const size_t bi = size_t(&b - B.data());
+        if (&b == mtp) write_then_n(wr, ret, b.fac, mtp_norm, x, nullptr, nullptr, nullptr, n);
+        else if (bi + 1 < size_t(nmain)) {
+            const Block& nb = B[bi + 1];
+            const bool nm = nb.ffn == 'E';
+            write_then_n(wr, ret, nb.fac, nb.attn_norm, x, nm ? nb.fac + 9 : nullptr, nb.sc_norm, xsc, n);
+        } else write_then_n(wr, ret, readout, out_norm, x, nullptr, nullptr, nullptr, n);
+    }
+    // (positions from vst: k_vstate first)
+    void record_block_n(const Block& b, int n) {
+        const bool moe = b.ffn == 'E';
+        if (&b == B.data()) k_read<<<n, 1024, 0, sm>>>(S, b.fac, b.attn_norm, x, moe ? b.fac + 9 : nullptr, b.sc_norm, xsc);
+        if (moe) {   // (the routers first: the CPU works on its experts for all rows meanwhile)
+            mvn(b.lat_down, xsc, kD, nullptr, lat, kLat, n);
+            for (int t = 0; t < n; ++t)
+                k_router<<<kE / 4, 128, 0, sm>>>(xsc + t * kD, b.router, b.rbias, lat + t * kLat, rl, idx + t * kTop, wts + t * kTop, b.slot, ridx + t * kTop,
+                                                 done, hy_s_dev, hy_ctr, t, t == n - 1);
+        }
+        if (b.mixer == 'M') {
+            mvn(b.proj, x, kD, nullptr, proj, kProj, n);
+            mvbn(b.db, kDB, kD, x, kD, db, kDB, n);
+            for (int t = 0; t < n; ++t) {
+                k_gdp_dec<<<kNh, 256, 0, sm>>>(proj + t * kProj, db + t * kDB, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, b.onorm, y + t * kZd);
+                if (t + 1 < n) {
+                    float* sn = b.snap + size_t(t) * kSnapN;
+                    CK(hipMemcpyAsync(sn, b.ssm, size_t(kNh) * kDv * kDk * 4, hipMemcpyDeviceToDevice, sm));
+                    CK(hipMemcpyAsync(sn + size_t(kNh) * kDv * kDk, b.convs, size_t(kConvC) * 3 * 4, hipMemcpyDeviceToDevice, sm));
+                }
+            }
+            mvn(b.gdp_out, y, kZd, nullptr, upd, kD, n);
+        } else {
+            mvn(b.qkv, x, kD, nullptr, qkv, kQkv, n);
+            if (ix_on) {
+                mvbn(b.ix_wk, kIxD, kD, x, kD, ixk, kIxD, n);
+                k_ix_key<<<n, kIxD, 0, sm>>>(ixk, b.ix_kn_w, b.ix_kn_b, b.KI, state, 0);
+                k_ln<<<n, 256, 0, sm>>>(x, b.ix_qn_w, b.ix_qn_b, kD, ixx);
+                mvbn(b.ix_wq, kIxH * kIxD, kD, ixx, kD, ixq, kIxH * kIxD, n);
+                mvbn(b.ix_wp, kIxH, kD, x, kD, ixw, kIxH, n);
+                for (int t = 0; t < n; ++t) {
+                    const int* vs = vst + 2 * t;
+                    int* L = ixl + t * kTopKeys;
+                    k_ixd_score<<<(max_ctx + 2047) / 2048, 256, 0, sm>>>(ixq + t * kIxH * kIxD, ixw + t * kIxH, b.KI, vs, ixs, ixw2);
+                    k_ixd_bin<<<1, 1024, 0, sm>>>(vs, ixw2);
+                    k_ixd_gather<<<(max_ctx + 4095) / 4096, 256, 0, sm>>>(ixs, vs, ixw2, L, ixcu, ixcj);
+                    k_ixd_finish<<<1, 1024, 0, sm>>>(vs, ixw2, ixcu, ixcj, L, ixn + t);
+                }
+            }
+            for (int t = 0; t < n; ++t) {   // (row t's k / v go to the cache in its own launch: the later rows see them)
+                k_att_dec<<<kAttnChunks, 256, 0, sm>>>(qkv + t * kQkv, b.K, b.V, part, vst + 2 * t, ix_on ? ixl + t * kTopKeys : nullptr, ix_on ? ixn + t : nullptr);
+                k_att_merge<<<kHq, kHd, 0, sm>>>(part, att + t * kAq);
+            }
+            mvn(b.att_out, att, kAq, nullptr, upd, kD, n);
+        }
+        if (!b.ffn) { write_next_n(b, b.fac + 3, b.fac + 6, n); return; }
+        write_then_n(b.fac + 3, b.fac + 6, b.fac + 12, b.ffn_norm, x, nullptr, nullptr, nullptr, n);
+        mvn(b.up, x, kD, nullptr, hid, b.up.rows, n, 0, 1);
+        mvn(b.down, hid, b.up.rows, nullptr, upd, kD, n);
+        if (moe) {
+            k_moe_up2n<<<dim3(kTop * kFfE / (8 * kUpRw), n), 256, 0, sm>>>(lat, b.slots, b.slots2, b.n_slots, ridx, act);
+            k_moe_down2n<<<dim3(kLat / (8 * kDnRw), kTop, n), 256, 0, sm>>>(act, b.slots, b.slots2, b.n_slots, ridx, ye);
+            k_moe_combine<<<dim3((kLat + 255) / 256, n), 256, 0, sm>>>(laty, ye, ridx, wts, hy_s_dev, hy_ctr);
+            mvn(b.lat_up, laty, kLat, b.lat_norm, upd, kD, n, 1);
+        }
+        write_next_n(b, b.fac + 15, b.fac + 18, n);
+    }
+    std::map<int, hipGraphExec_t> vgraph;              // the checking step's, by rows
+    std::map<std::pair<int, int>, hipGraphExec_t> mgraph;   // the draft head's, by (rows, guesses)
+    void capture(hipGraphExec_t& g, const std::function<void()>& rec) {
+        hipGraph_t gr;
+        CK(hipStreamBeginCapture(sm, hipStreamCaptureModeThreadLocal));
+        rec();
+        CK(hipStreamEndCapture(sm, &gr));
+        CK(hipGraphInstantiate(&g, gr, nullptr, nullptr, 0));
+        CK(hipGraphDestroy(gr));
+    }
+    // rows vtok[0 .. n - 1] at state[0] ..: each row's next word into vout[2 t + 1], the hidden rows into xh
+    void record_check(int n) {
+        k_vstate<<<1, 32, 0, sm>>>(state, vst, n);
+        k_embed_n<<<dim3(kD / 256, n), 256, 0, sm>>>(embed, vtok, S);
+        for (int bi = 0; bi < nmain; ++bi) record_block_n(B[bi], n);
+        mvn(head, x, kD, nullptr, logits, vocab, n);
+        for (int t = 0; t < n; ++t) k_argmax64<<<64, 1024, 0, sm>>>(logits + size_t(t) * vocab, vocab, vout + 2 * t, best, done2);
+        CK(hipMemcpyAsync(xh, x, size_t(n) * kD * 4, hipMemcpyDeviceToDevice, sm));
+    }
+    // the draft head over m rows (words mtok[j] after hidden rows xh[j], positions mctl[0] + j: the checked rows it has
+    // not seen), then k - 1 more guesses from its own output (positions mctl[1] ..); the guesses into vtok[1 .. k]
+    void record_draft(int m, int k) {
+        float* S0 = S;
+        int* st0 = state;
+        S = mS;
+        state = mstate;
+        k_mtp_in_n<<<m, 1024, 0, sm>>>(embed, mtok, xh, mtp_ne, mtp_nh, mcat, mctl, 0, mstate);
+        mvn(mtp_lin, mcat, 2 * kD, nullptr, mS, 3 * kD, m);
+        k_vstate<<<1, 32, 0, sm>>>(mstate, vst, m);
+        k_read<<<m, 1024, 0, sm>>>(mS, mtp->fac, mtp->attn_norm, x, mtp->fac + 9, mtp->sc_norm, xsc);
+        record_block_n(*mtp, m);
+        mv(dhead(), x + size_t(m - 1) * kD, nullptr, mlogits);
+        k_argmax64<<<64, 1024, 0, sm>>>(mlogits, dhead().rows, mstate, best, done2);
+        CK(hipMemcpyAsync(vtok + 1, mstate + 1, 4, hipMemcpyDeviceToDevice, sm));
+        for (int d = 1; d < k; ++d) {
+            k_mtp_in_n<<<1, 1024, 0, sm>>>(embed, vtok + d, d == 1 ? x + size_t(m - 1) * kD : x, mtp_ne, mtp_nh, mcat, mctl + 1, d - 1, mstate);
+            mv(mtp_lin, mcat, nullptr, mS);
+            k_read<<<1, 1024, 0, sm>>>(mS, mtp->fac, mtp->attn_norm, x, mtp->fac + 9, mtp->sc_norm, xsc);
+            record_block(*mtp);
+            mv(dhead(), x, nullptr, mlogits);
+            k_argmax64<<<64, 1024, 0, sm>>>(mlogits, dhead().rows, mstate, best, done2);
+            CK(hipMemcpyAsync(vtok + 1 + d, mstate + 1, 4, hipMemcpyDeviceToDevice, sm));
+        }
+        S = S0;
+        state = st0;
+    }
+    // the draft head's guesses come from the first M5_MTP_VOCAB words of the table (default all): the head's first rows
+    W8 dhead() const {
+        static const int nv = std::getenv("M5_MTP_VOCAB") ? std::atoi(std::getenv("M5_MTP_VOCAB")) : 0;
+        W8 h = head;
+        if (nv > 0 && nv < h.rows) h.rows = nv / 32 * 32;
+        return h;
+    }
+    void run_draft(int m, int k) {
+        auto& g = mgraph[{m, k}];
+        if (!g) capture(g, [&] { record_draft(m, k); });
+        CK(hipGraphLaunch(g, sm));
+        for (int d = 0; d < k; ++d) hy_serve(*mtp);
+    }
+    // after the prompt: guesses from the last hidden state (xh) and the next word (state[1]) at position state[0] - 1
+    int spec_k = 0;
+    void spec_start(int k) {
+        spec_k = k;
+        CK(hipMemcpyAsync(hv, state, 8, hipMemcpyDeviceToHost, sm));
+        CK(hipStreamSynchronize(sm));
+        const int p = hv[0], c = hv[1];
+        hv[8] = c; hv[9] = p - 1; hv[10] = p;
+        CK(hipMemcpyAsync(mtok, hv + 8, 4, hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(vtok, hv + 8, 4, hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(mctl, hv + 9, 8, hipMemcpyHostToDevice, sm));
+        m5_cpu::set_active(true);
+        run_draft(1, k);
+        m5_cpu::set_active(false);
+    }
+    // one checking step: the words it settles (1 .. k + 1) appended to out; state[1] the last of them
+    size_t spec_steps = 0, spec_words = 0;
+    double spec_t_check = 0, spec_t_draft = 0;
+    void spec_step(std::vector<int>& out) {
+        const int k = spec_k, n = k + 1;
+        if (pos + n + 1 > max_ctx) { std::fprintf(stderr, "strata-mistral5: context full (%d)\n", max_ctx); std::exit(1); }
+        lend_start();
+        m5_cpu::set_active(true);
+        auto& g = vgraph[n];
+        if (!g) capture(g, [&] { record_check(n); });
+        CK(hipGraphLaunch(g, sm));
+        const auto c0 = std::chrono::steady_clock::now();
+        for (int bi = 0; bi < nmain; ++bi) if (B[bi].ffn == 'E') hy_serve(B[bi]);
+        CK(hipMemcpyAsync(hv, vout, 2 * kNT * 4, hipMemcpyDeviceToHost, sm));
+        CK(hipMemcpyAsync(hv + 16, vtok, kNT * 4, hipMemcpyDeviceToHost, sm));
+        CK(hipStreamSynchronize(sm));
+        const auto c1 = std::chrono::steady_clock::now();
+        spec_t_check += std::chrono::duration<double>(c1 - c0).count();
+        int a = 0;
+        while (a < k && hv[16 + a + 1] == hv[2 * a + 1]) ++a;
+        for (int t = 0; t <= a; ++t) out.push_back(hv[2 * t + 1]);
+        if (a < k)   // (back to the state after row a)
+            for (int bi = 0; bi < nmain; ++bi) {
+                const Block& b = B[bi];
+                if (b.mixer != 'M') continue;
+                const float* sn = b.snap + size_t(a) * kSnapN;
+                CK(hipMemcpyAsync(b.ssm, sn, size_t(kNh) * kDv * kDk * 4, hipMemcpyDeviceToDevice, sm));
+                CK(hipMemcpyAsync(b.convs, sn + size_t(kNh) * kDv * kDk, size_t(kConvC) * 3 * 4, hipMemcpyDeviceToDevice, sm));
+            }
+        const int p0 = pos;
+        pos += a + 1;
+        spec_steps++;
+        spec_words += a + 1;
+        for (int t = 0; t <= a; ++t) hv[24 + t] = hv[2 * t + 1];   // (the draft head's words: the settled ones)
+        hv[32] = pos; hv[33] = hv[2 * a + 1]; hv[34] = p0; hv[35] = pos;
+        CK(hipMemcpyAsync(state, hv + 32, 8, hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(mtok, hv + 24, (a + 1) * 4, hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(vtok, hv + 33, 4, hipMemcpyHostToDevice, sm));
+        CK(hipMemcpyAsync(mctl, hv + 34, 8, hipMemcpyHostToDevice, sm));
+        run_draft(a + 1, k);
+        if (std::getenv("M5_SPEC_PROF")) { CK(hipStreamSynchronize(sm)); spec_t_draft += std::chrono::duration<double>(std::chrono::steady_clock::now() - c1).count(); }
+        m5_cpu::set_active(false);
+        heat_tick(a);   // (adapt_after_step ticks one more)
+        adapt_after_step();
+        lend_poll();
     }
     // the CPU's half of MoE block b: wait for the card's post, compute the experts it does not hold, hand the sum back
     // ---- the adaptive tier (strata-gptoss's): the card's expert slots follow the routing. Each MoE block keeps its
@@ -1485,22 +1928,62 @@ struct Model {
         std::atomic_thread_fence(std::memory_order_acquire);
         const auto w1 = std::chrono::steady_clock::now();
         hy_t_wait += std::chrono::duration<double>(w1 - w0).count();
-        m5_cpu::Expert ex[kTop];
-        float w[kTop];
-        int n = 0;
-        const int bi = int(&b - B.data());
-        for (int k = 0; k < kTop; ++k) {
-            const int e = H->idx[k];
-            heat[b.moe][e] += heat_inc;
-            if (b.slot_h[e] >= 0) { ++hy_card; continue; }
-            missed.emplace_back(bi, e);
-            const uint8_t* s = arena + (size_t(b.moe) * kE + e) * kSlotBytes;
-            ex[n] = {{s, s + kUpQ}, {s + kUpQ + kUpE, s + kUpQ + kUpE + kDnQ}};
-            w[n++] = H->w[k];
+        const int bi = int(&b - B.data()), rows = std::max(1, std::min<int>(kNT, H->rows));
+        static const bool hy_skip = std::getenv("M5_HY_SKIP") != nullptr;   // (timing only: the CPU computes nothing, wrong output)
+        if (hy_skip) {
+            for (int r = 0; r < rows; ++r) H->has_row[r] = 0;
+            std::atomic_thread_fence(std::memory_order_release);
+            H->out_seq = sq;
+            return;
         }
-        hy_cpu += n;
-        if (n) m5_cpu::moe((const float*) H->x, kLat, kFfE, n, ex, w, kClamp, (float*) H->y);
-        H->has = n > 0;
+        static const bool rows_old = std::getenv("M5_CPU_ROWS_OLD") != nullptr;   // (a check: each row on its own)
+        if (rows > 1 && !rows_old) {   // (each missed expert read once for the rows that chose it)
+            m5_cpu::Expert ex[kNT * kTop];
+            float w[kNT * kTop * kNT] = {};
+            int ue[kNT * kTop], nu = 0;
+            for (int r = 0; r < rows; ++r) {
+                H->has_row[r] = 0;
+                for (int k = 0; k < kTop; ++k) {
+                    const int e = H->idx[r][k];
+                    heat[b.moe][e] += heat_inc;
+                    if (b.slot_h[e] >= 0) { ++hy_card; continue; }
+                    int u = 0;
+                    while (u < nu && ue[u] != e) ++u;
+                    if (u == nu) {
+                        ue[nu++] = e;
+                        missed.emplace_back(bi, e);
+                        const uint8_t* s = arena + (size_t(b.moe) * kE + e) * kSlotBytes;
+                        ex[u] = {{s, s + kUpQ}, {s + kUpQ + kUpE, s + kUpQ + kUpE + kDnQ}};
+                    }
+                    w[u * rows + r] = H->w[r][k];
+                    H->has_row[r] = 1;
+                    ++hy_cpu;
+                }
+            }
+            hy_cpu_unique += nu;
+            if (nu) {
+                const float* xs[kNT];
+                float* ys[kNT];
+                for (int r = 0; r < rows; ++r) { xs[r] = (const float*) H->x[r]; ys[r] = (float*) H->y[r]; }
+                m5_cpu::moe_rows(rows, xs, kLat, kFfE, nu, ex, w, kClamp, ys);
+            }
+        } else for (int r = 0; r < rows; ++r) {
+            m5_cpu::Expert ex[kTop];
+            float w[kTop];
+            int n = 0;
+            for (int k = 0; k < kTop; ++k) {
+                const int e = H->idx[r][k];
+                heat[b.moe][e] += heat_inc;
+                if (b.slot_h[e] >= 0) { ++hy_card; continue; }
+                missed.emplace_back(bi, e);
+                const uint8_t* s = arena + (size_t(b.moe) * kE + e) * kSlotBytes;
+                ex[n] = {{s, s + kUpQ}, {s + kUpQ + kUpE, s + kUpQ + kUpE + kDnQ}};
+                w[n++] = H->w[r][k];
+            }
+            hy_cpu += n;
+            if (n) m5_cpu::moe((const float*) H->x[r], kLat, kFfE, n, ex, w, kClamp, (float*) H->y[r]);
+            H->has_row[r] = n > 0;
+        }
         hy_t_cpu += std::chrono::duration<double>(std::chrono::steady_clock::now() - w1).count();
         std::atomic_thread_fence(std::memory_order_release);
         H->out_seq = sq;
@@ -1512,18 +1995,20 @@ struct Model {
         m5_cpu::set_active(true);
         if (no_graph) {
             k_embed<<<kD / 256, 256, 0, sm>>>(embed, state, S);
-            for (const Block& b : B) {
-                record_block(b);
-                if (b.ffn == 'E') hy_serve(b);
+            for (int bi = 0; bi < nmain; ++bi) {
+                record_block(B[bi]);
+                if (B[bi].ffn == 'E') hy_serve(B[bi]);
             }
             record_head();
+            if (mtp) { CK(hipMemcpyAsync(xh, x, kD * 4, hipMemcpyDeviceToDevice, sm)); record_mtp(); hy_serve(*mtp); }
         } else {
             if (!graph) {
                 hipGraph_t gr;
                 CK(hipStreamBeginCapture(sm, hipStreamCaptureModeThreadLocal));
                 k_embed<<<kD / 256, 256, 0, sm>>>(embed, state, S);
-                for (const Block& b : B) record_block(b);
+                for (int bi = 0; bi < nmain; ++bi) record_block(B[bi]);
                 record_head();
+                if (mtp) { CK(hipMemcpyAsync(xh, x, kD * 4, hipMemcpyDeviceToDevice, sm)); record_mtp(); }
                 CK(hipStreamEndCapture(sm, &gr));
                 CK(hipGraphInstantiate(&graph, gr, nullptr, nullptr, 0));
                 CK(hipGraphDestroy(gr));
@@ -1536,9 +2021,13 @@ struct Model {
         adapt_after_step();
         lend_poll();
     }
+    size_t mtp_hits = 0, mtp_tries = 0;
+    int draft = -1;   // the draft head's guess for the word after the one next_token returns
     int next_token() {
+        if (mtp) CK(hipMemcpyAsync(host_mstate, mstate, 8, hipMemcpyDeviceToHost, sm));
         CK(hipMemcpyAsync(host_state, state, 8, hipMemcpyDeviceToHost, sm));
         CK(hipStreamSynchronize(sm));
+        if (mtp) draft = host_mstate[1];
         return host_state[1];
     }
     // ---- the prompt path (m5_prefill.cuh): chunks of up to TC tokens
@@ -1753,7 +2242,7 @@ struct Model {
         if (!ring_chunk) return;
         rq.clear(); rl0.assign(n_moe, 0); rl1.assign(n_moe, 0);
         for (const Block& b : B) {
-            if (b.ffn != 'E') continue;
+            if (b.ffn != 'E' || &b == mtp) continue;
             rl0[b.moe] = int(rq.size());
             for (int e = 0; e < kE; ++e) if (b.slot_h[e] < 0) rq.push_back({b.moe, e});
             rl1[b.moe] = int(rq.size());
@@ -2045,7 +2534,7 @@ struct Model {
         k_pf_embed<<<T, 256, 0, sm>>>(embed, pids, pS);
         if (pf_prof() && pft.empty()) pf_last = std::chrono::steady_clock::now();
         mark("other");
-        for (Block& b : B) pf_block(b, T, pos);
+        for (int bi = 0; bi < nmain; ++bi) pf_block(B[bi], T, pos);
         mark("other");
         heat_tick(T);
         pf_read(T, readout, out_norm, px, nullptr, nullptr, nullptr, 0);
@@ -2064,6 +2553,7 @@ struct Model {
         } else mv(head, px + size_t(T - 1) * kD, nullptr, logits);
         hpos[0] = pos + T - 1;
         CK(hipMemcpyAsync(state, hpos, 4, hipMemcpyHostToDevice, sm));
+        if (mtp) CK(hipMemcpyAsync(xh, px + size_t(T - 1) * kD, kD * 4, hipMemcpyDeviceToDevice, sm));   // (the draft head's first hidden row)
         k_argmax64<<<64, 1024, 0, sm>>>(logits, vocab, state, best, done2);
         CK(hipStreamSynchronize(sm));
         if (ring_chunk && r_freed_upto != (long long) rq.size()) { std::fprintf(stderr, "strata-mistral5: the ring was not used up (%lld of %zu)\n", r_freed_upto, rq.size()); std::exit(1); }
@@ -2081,13 +2571,23 @@ struct Model {
         int* pin = nullptr;
         CK(hipHostMalloc(&pin, std::max<size_t>(toks.size(), 1) * 4, 0));
         std::memcpy(pin, toks.data(), toks.size() * 4);
+        int* force = nullptr;   // (the draft head reads the prompt's own next word)
+        CK(hipHostMalloc(&force, std::max<size_t>(toks.size(), 1) * 8, 0));
+        for (size_t i = 0; i < toks.size(); ++i) { force[2 * i] = i + 1 < toks.size(); force[2 * i + 1] = i + 1 < toks.size() ? toks[i + 1] : 0; }
         for (size_t i = 0; i < toks.size(); ++i) {
             CK(hipMemcpyAsync(state + 1, pin + i, 4, hipMemcpyHostToDevice, sm));
+            if (mtp) CK(hipMemcpyAsync(mforce, force + 2 * i, 8, hipMemcpyHostToDevice, sm));
             step();
+            if (mtp && i + 2 < toks.size()) {   // (its guess against the prompt's word after the next)
+                next_token();
+                mtp_tries++;
+                mtp_hits += draft == toks[i + 2];
+            }
             if (after_each) after_each();
         }
         CK(hipStreamSynchronize(sm));
         CK(hipHostFree(pin));
+        CK(hipHostFree(force));
     }
     // the serving path's restart point: 0 starts the conversation again; any other position must be where the cache
     // already is (the delta-product states cannot be rewound)
@@ -2178,8 +2678,29 @@ int main(int argc, char** argv) {
     const auto t2 = std::chrono::steady_clock::now();
     m.hy_t_wait = m.hy_t_cpu = 0;
     m.hy_cpu = m.hy_card = 0;
-    for (int n = 0; n < n_new; ++n) {
+    if (m.mtp) {
+        if (m.mtp_tries) std::fprintf(stderr, "strata-mistral5: draft head on the prompt: %zu of %zu right (%.1f%%)\n", m.mtp_hits, m.mtp_tries, 100.0 * m.mtp_hits / m.mtp_tries);
+        m.mtp_hits = m.mtp_tries = 0;
+    }
+    int prev_draft = -1;
+    const int spec = m.mtp && std::getenv("M5_MTP_DEPTH") ? std::max(1, std::min(kNT - 1, std::atoi(std::getenv("M5_MTP_DEPTH")))) : 0;
+    if (spec && n_new > 0) {   // guess and check: the draft head's spec guesses, checked in one pass
+        std::vector<int> outw = {m.next_token()};
+        m.spec_start(spec);
+        while (int(outw.size()) < n_new) m.spec_step(outw);
+        outw.resize(n_new);
+        for (int n = 0; n < n_new; ++n) std::printf("%d%s", outw[n], n + 1 < n_new ? "," : "\n");
+        std::fflush(stdout);
+        std::fprintf(stderr, "strata-mistral5: %zu checking steps settled %zu words (%.2f a step, %d guesses each)\n", m.spec_steps, m.spec_words,
+                     double(m.spec_words) / std::max<size_t>(1, m.spec_steps), spec);
+        if (m.hy_cpu_unique) std::fprintf(stderr, "strata-mistral5: the CPU's experts in checking steps: %zu row choices, %zu experts read\n", m.hy_cpu, m.hy_cpu_unique);
+        std::fprintf(stderr, "strata-mistral5: a checking step %.2f ms, the draft head after it %.2f ms (M5_SPEC_PROF)\n", m.spec_t_check * 1e3 / std::max<size_t>(1, m.spec_steps),
+                     m.spec_t_draft * 1e3 / std::max<size_t>(1, m.spec_steps));
+    }
+    for (int n = 0; n < (spec ? 0 : n_new); ++n) {
         const int nxt = m.next_token();
+        if (prev_draft >= 0) { m.mtp_tries++; m.mtp_hits += prev_draft == nxt; }
+        prev_draft = m.mtp ? m.draft : -1;
         std::printf("%d%s", nxt, n + 1 < n_new ? "," : "\n");
         std::fflush(stdout);
         m.step();
@@ -2195,6 +2716,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-mistral5: %.0f%% of the chosen experts on the card; a token: %.2f ms waiting for the card's post, %.2f ms on the CPU\n",
                      100.0 * m.hy_card / std::max<size_t>(1, m.hy_card + m.hy_cpu), m.hy_t_wait * 1e3 / n_new, m.hy_t_cpu * 1e3 / n_new);
     std::fprintf(stderr, "strata-mistral5: %zu expert swaps\n", m.n_swaps);
+    if (m.mtp && m.mtp_tries) std::fprintf(stderr, "strata-mistral5: draft head while writing: %zu of %zu right (%.1f%%)\n", m.mtp_hits, m.mtp_tries, 100.0 * m.mtp_hits / m.mtp_tries);
     m.save_profile();
     return 0;
 }

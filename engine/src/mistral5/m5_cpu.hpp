@@ -16,5 +16,8 @@ void init(int threads);
 void set_active(bool active);
 // y (n_in) = sum_k w[k] * down_k(relu2c(up_k x)), relu2c(v) = relu(c tanh(v / c))^2
 void moe(const float* x, int n_in, int n_ff, int n, const Expert* ex, const float* w, float clamp, float* y);
+// R rows (up to 4) at once: y[r] = sum_u w[u * R + r] * down_u(relu2c(up_u x[r])) over nu experts, each expert's weights
+// read once for the rows that chose it (w[u * R + r] != 0)
+void moe_rows(int R, const float* const* x, int n_in, int n_ff, int nu, const Expert* ex, const float* w, float clamp, float* const* y);
 
 }  // namespace m5_cpu
