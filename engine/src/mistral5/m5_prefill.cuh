@@ -874,6 +874,121 @@ __device__ __forceinline__ float rsum16(float x) {
     x += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, x), 0x168, 0xF, 0xF, false));
     return x;
 }
+// The writing step's indexer over the whole card (n = state[0] + 1 keys; nothing when n <= kTopKeys). The work area:
+// a histogram of the scores' top 12 bits and counters, zero between uses (the last kernel clears what it used).
+struct IxWork { unsigned hist[4096]; unsigned pre, want, c_gt, c_cand; };
+// 1: scores (block: 2048 keys; half a warp a key, 8 dims a lane), into sc and the histogram
+__global__ void __launch_bounds__(256) k_ixd_score(const float* qi, const float* wi, const __half* KI, const int* state, float* sc, IxWork* w) {
+    __shared__ unsigned hist[4096];
+    const int n = state[0] + 1, base = blockIdx.x * 2048;
+    if (n <= kTopKeys || base >= n) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, half = lane >> 4;
+    for (int i = tid; i < 4096; i += 256) hist[i] = 0;
+    float q[kIxH][8], ws[kIxH];
+#pragma unroll
+    for (int h = 0; h < kIxH; ++h) {
+        ws[h] = wi[h] * rsqrtf(float(kIxD)) * rsqrtf(float(kIxH));
+#pragma unroll
+        for (int e = 0; e < 8; ++e) q[h][e] = qi[h * kIxD + l16 * 8 + e];
+    }
+    __syncthreads();
+    for (int it = 0; it < 128; ++it) {
+        const int key = base + warp * 256 + it * 2 + half;
+        const bool ok = key < n;
+        const uint4 u = ok ? *(const uint4*) (KI + size_t(key) * kIxD + l16 * 8) : make_uint4(0, 0, 0, 0);
+        const __half* hk = (const __half*) &u;
+        float d[kIxH];
+#pragma unroll
+        for (int h = 0; h < kIxH; ++h) {
+            float a = 0;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a += q[h][e] * __half2float(hk[e]);
+            d[h] = rsum16(a);
+        }
+        if (ok && l16 == 0) {
+            float sv = 0;
+#pragma unroll
+            for (int h = 0; h < kIxH; ++h) sv += fmaxf(d[h], 0.f) * ws[h];
+            sc[key] = sv;
+            atomicAdd(&hist[ix_key(sv) >> 20], 1u);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 4096; i += 256) if (hist[i]) atomicAdd(&w->hist[i], hist[i]);
+}
+// 2: the bin holding the kTopKeys-th largest (one block of 1024; clears the histogram)
+__global__ void __launch_bounds__(1024) k_ixd_bin(const int* state, IxWork* w) {
+    const int n = state[0] + 1, tid = threadIdx.x;
+    if (n <= kTopKeys) return;
+    if (tid < 32) {
+        unsigned part = 0;
+        for (int b = 0; b < 128; ++b) part += w->hist[4095 - (tid * 128 + b)];
+        unsigned incl = part;
+        for (int o = 1; o < 32; o <<= 1) { const unsigned v = __shfl_up(incl, o, 32); if (tid >= o) incl += v; }
+        const unsigned excl = incl - part;
+        if (excl < kTopKeys && incl >= kTopKeys) {
+            unsigned cum = excl;
+            for (int b = 0; b < 128; ++b) {
+                const int bin = 4095 - (tid * 128 + b);
+                if (cum + w->hist[bin] >= kTopKeys) { w->want = kTopKeys - cum; w->pre = unsigned(bin) << 20; break; }
+                cum += w->hist[bin];
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 4096; i += 1024) w->hist[i] = 0;
+}
+// 3: keys above the bin to the list, the bin's keys to cand (block: 4096 keys)
+__global__ void __launch_bounds__(256) k_ixd_gather(const float* sc, const int* state, IxWork* w, int* list, unsigned* cu, int* cj) {
+    const int n = state[0] + 1, base = blockIdx.x * 4096;
+    if (n <= kTopKeys || base >= n) return;
+    const unsigned bin = w->pre >> 20;
+    for (int j = base + threadIdx.x; j < min(n, base + 4096); j += 256) {
+        const unsigned u = ix_key(sc[j]);
+        if ((u >> 20) > bin) list[atomicAdd(&w->c_gt, 1u)] = j;
+        else if ((u >> 20) == bin) { const unsigned e = atomicAdd(&w->c_cand, 1u); cu[e] = u; cj[e] = j; }
+    }
+}
+// 4: the rest of the list from cand (the last 20 bits, 8, 8, 4 a pass); nsel; clears the counters
+__global__ void __launch_bounds__(1024) k_ixd_finish(const int* state, IxWork* w, const unsigned* cu, const int* cj, int* list, int* nsel) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_pre, s_want;
+    __shared__ int c_gt, c_eq;
+    const int n = state[0] + 1, tid = threadIdx.x;
+    if (n <= kTopKeys) { if (tid == 0) nsel[0] = 0; return; }
+    const int nc = int(w->c_cand);
+    if (tid == 0) { s_pre = w->pre; s_want = w->want; c_gt = int(w->c_gt); c_eq = 0; }
+    unsigned mask = 0xFFF00000u;
+    __syncthreads();
+    const int shifts[3] = {12, 4, 0}, widths[3] = {8, 8, 4};
+    for (int p = 0; p < 3; ++p) {
+        const int shift = shifts[p], nb = 1 << widths[p];
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        const unsigned pre = s_pre;
+        for (int e = tid; e < nc; e += 1024) if ((cu[e] & mask) == pre) atomicAdd(&hist[(cu[e] >> shift) & unsigned(nb - 1)], 1u);
+        __syncthreads();
+        if (tid == 0) {
+            unsigned cum = 0, want = s_want;
+            for (int b = nb - 1; b >= 0; --b) {
+                if (cum + hist[b] >= want) { s_want = want - cum; s_pre = pre | (unsigned(b) << shift); break; }
+                cum += hist[b];
+            }
+        }
+        mask |= unsigned(nb - 1) << shift;
+        __syncthreads();
+    }
+    const unsigned key = s_pre, take_eq = s_want;
+    for (int e = tid; e < nc; e += 1024) {
+        const unsigned u = cu[e];
+        if (u > key) list[atomicAdd(&c_gt, 1)] = cj[e];
+        else if (u == key) { const int x = atomicAdd(&c_eq, 1); if (unsigned(x) < take_eq) list[kTopKeys - take_eq + x] = cj[e]; }
+    }
+    __syncthreads();
+    if (tid == 0) { nsel[0] = kTopKeys; w->c_gt = 0; w->c_cand = 0; }
+}
+// (M5_IXD_OLD: the writing step's one-block indexer kernels)
+inline bool ixd_old() { static const bool o = std::getenv("M5_IXD_OLD") != nullptr; return o; }
 // block (h, g): state rows g R .. g R + R - 1, thread (v = t / 16, columns 8 (t % 16) ..) in registers; nc chunks from tb
 __global__ void __launch_bounds__(256) k_gdp_seq(const float* prep, int nc, int tb, int T, const float* proj, float* state, float* y) {
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x, v = t >> 4, ln = t & 15, kk = ln * 8;

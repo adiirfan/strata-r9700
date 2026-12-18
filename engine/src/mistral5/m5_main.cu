@@ -926,7 +926,9 @@ struct Model {
     int *idx, *ridx;
     bool ix_on = false;               // the context reaches past kTopKeys: the indexer runs
     float *ixk = nullptr, *ixx = nullptr, *ixq = nullptr, *ixw = nullptr, *ixs = nullptr;
-    int *ixl = nullptr, *ixn = nullptr;
+    int *ixl = nullptr, *ixn = nullptr, *ixcj = nullptr;
+    unsigned* ixcu = nullptr;
+    IxWork* ixw2 = nullptr;
     float2* best;
     unsigned *done, *done2;
     int pos = 0;
@@ -1154,6 +1156,8 @@ struct Model {
         if (ix_on) {
             f(ixk, kIxD); f(ixx, kD); f(ixq, kIxH * kIxD); f(ixw, kIxH); f(ixs, max_ctx);
             CK(hipMalloc(&ixl, kTopKeys * 4)); CK(hipMalloc(&ixn, 4)); CK(hipMemset(ixn, 0, 4));
+            CK(hipMalloc(&ixw2, sizeof(IxWork))); CK(hipMemset(ixw2, 0, sizeof(IxWork)));
+            CK(hipMalloc(&ixcu, size_t(max_ctx) * 4)); CK(hipMalloc(&ixcj, size_t(max_ctx) * 4));
         }
         CK(hipMalloc(&best, 64 * sizeof(float2)));
         CK(hipMalloc(&done, 4)); CK(hipMemset(done, 0, 4));
@@ -1330,8 +1334,15 @@ struct Model {
                 k_ln<<<1, 256, 0, sm>>>(x, b.ix_qn_w, b.ix_qn_b, kD, ixx);
                 k_mvb<<<kIxH * kIxD / 8, 256, 0, sm>>>(b.ix_wq, ixx, kIxH * kIxD, kD, ixq);
                 k_mvb<<<1, 256, 0, sm>>>(b.ix_wp, x, kIxH, kD, ixw);
-                k_ix_score<<<dim3((max_ctx + 255) / 256, 1), 256, 0, sm>>>(ixq, ixw, b.KI, state, 0, ixs, max_ctx);
-                k_ix_topk<<<1, 1024, 0, sm>>>(ixs, max_ctx, state, 0, ixl, ixn);
+                if (ixd_old()) {
+                    k_ix_score<<<dim3((max_ctx + 255) / 256, 1), 256, 0, sm>>>(ixq, ixw, b.KI, state, 0, ixs, max_ctx);
+                    k_ix_topk<<<1, 1024, 0, sm>>>(ixs, max_ctx, state, 0, ixl, ixn);
+                } else {   // (the whole card: scores and a histogram, the line's bin, a gather, the bin's keys)
+                    k_ixd_score<<<(max_ctx + 2047) / 2048, 256, 0, sm>>>(ixq, ixw, b.KI, state, ixs, ixw2);
+                    k_ixd_bin<<<1, 1024, 0, sm>>>(state, ixw2);
+                    k_ixd_gather<<<(max_ctx + 4095) / 4096, 256, 0, sm>>>(ixs, state, ixw2, ixl, ixcu, ixcj);
+                    k_ixd_finish<<<1, 1024, 0, sm>>>(state, ixw2, ixcu, ixcj, ixl, ixn);
+                }
             }
             k_att_dec<<<kAttnChunks, 256, 0, sm>>>(qkv, b.K, b.V, part, state, ix_on ? ixl : nullptr, ix_on ? ixn : nullptr);
             k_att_merge<<<kHq, kHd, 0, sm>>>(part, att);
@@ -1548,7 +1559,7 @@ struct Model {
     uint8_t* stage = nullptr;
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
     const uint8_t** hWp;
-    static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 4096; return n; }
+    static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 8192; return n; }
     // ---- the prompt buffers lent to experts while writing: filled at the first writing step after a prompt (on the copy
     // stream, the slots used once the copies are done), handed back at the next prompt piece. M5_NO_LEND=1: off
     uint8_t* lend_base = nullptr;
