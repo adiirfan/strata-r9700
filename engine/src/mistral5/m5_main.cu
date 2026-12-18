@@ -1559,6 +1559,9 @@ struct Model {
     uint8_t* stage = nullptr;
     int *hidx, *hslot, *hsrc, *htiles, *hpos;
     const uint8_t** hWp;
+    // phid: the FFN's hidden rows, and before that the scan's per-chunk work (room for one chunk at least: with small
+    // pieces the FFN's rows are fewer than one chunk's work, and the scan then made no progress)
+    size_t phid_n() const { return std::max(size_t(TC) * kFfDense, size_t(kNh) * kPrF); }
     static int chunk() { static const int n = std::getenv("M5_CHUNK") ? std::max(16, std::atoi(std::getenv("M5_CHUNK"))) : 8192; return n; }
     // ---- the prompt buffers lent to experts while writing: filled at the first writing step after a prompt (on the copy
     // stream, the slots used once the copies are done), handed back at the next prompt piece. M5_NO_LEND=1: off
@@ -1640,7 +1643,7 @@ struct Model {
         std::vector<std::pair<void**, size_t>> lendable;
         auto L = [&](auto*& p, size_t bytes) { lendable.emplace_back((void**) &p, (bytes + 255) & ~size_t(255)); };
         L(pS, size_t(TC) * 3 * kD * 4); L(pproj, size_t(TC) * kProj * 4); L(pdb, size_t(TC) * kDB * 4); L(py, size_t(TC) * kAq * 4);
-        L(pqkv, size_t(TC) * kQkv * 4); L(patt, size_t(TC) * kAq * 4); L(phid, size_t(TC) * kFfDense * 4); L(pYd, R * kLat * 4);
+        L(pqkv, size_t(TC) * kQkv * 4); L(patt, size_t(TC) * kAq * 4); L(phid, phid_n() * 4); L(pYd, R * kLat * 4);
         L(pxh, size_t(TC) * kFfDense * 2); L(pxh2, R * kFfE * 2); L(stage, size_t(2) * n_stage * kSlotBytes);
         lend_bytes = 0;
         for (const auto& l : lendable) lend_bytes += l.second;
@@ -1968,7 +1971,7 @@ struct Model {
             static const bool gdp_old = std::getenv("M5_GDP_OLD") != nullptr;   // (a check: the token-by-token kernel)
             if (gdp_old) k_gdp_pf<<<dim3(kNh, kGdpG), 256, 0, sm>>>(pproj, pdb, T, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, py);
             else gdp_two_part(sm, pproj, pdb, T, b.convw, b.convs, b.A_log, b.dt_bias, b.ssm, py, phid,
-                              int(size_t(TC) * kFfDense / (size_t(kNh) * kPrF)));   // (phid is free until the FFN)
+                              int(phid_n() / (size_t(kNh) * kPrF)));   // (phid is free until the FFN)
             k_gdp_norm<<<T, 256, 0, sm>>>(py, b.onorm);
             mark("gdp scan");
             gemm(b.gdp_out, py, nullptr, T, pupd, kD);
