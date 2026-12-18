@@ -1986,7 +1986,8 @@ struct Model {
                     else
                         k_ix_score<<<dim3((nmax + 255) / 256, g), 256, 0, sm>>>(pixq + size_t(t0) * kIxH * kIxD, pixw + t0 * kIxH, b.KI, nullptr,
                                                                                 p0 + t0, pixs, max_ctx);
-                    k_ix_topk<<<g, 1024, 0, sm>>>(pixs, max_ctx, nullptr, p0 + t0, pixl + size_t(t0) * kTopKeys, pixn + t0);
+                    if (ix_topk_old()) k_ix_topk<<<g, 1024, 0, sm>>>(pixs, max_ctx, nullptr, p0 + t0, pixl + size_t(t0) * kTopKeys, pixn + t0);
+                    else k_ix_topk2<<<g, 1024, 0, sm>>>(pixs, max_ctx, p0 + t0, pixl + size_t(t0) * kTopKeys, pixn + t0);
                 }
             }
             mark("att index");

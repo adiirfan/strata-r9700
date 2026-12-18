@@ -1118,6 +1118,100 @@ __global__ void __launch_bounds__(256) k_ix_score_mma(const float* qi, const flo
 }
 // (M5_IX_MMA: the prompt's indexer scores on the matrix units, 2 with the queries' lo half (default), 1 without, 0 off)
 inline int ix_mma() { static const int m = std::getenv("M5_IX_MMA") ? std::atoi(std::getenv("M5_IX_MMA")) : 2; return m; }
+// k_ix_topk in fewer trips over the row: a histogram of the keys' top 12 bits finds the bin holding the kTopKeys-th
+// largest; while that bin holds more than fits in LDS, one more trip narrows it by 8 bits. Then a trip sends keys above
+// the bin to the list and gathers the bin's keys in LDS, where the remaining bits are selected. Same set as k_ix_topk
+// (ties to any). 1024 threads
+__global__ void __launch_bounds__(1024) k_ix_topk2(const float* sc, int ld, int p0, int* list, int* nsel) {
+    constexpr int CAP = 3072;
+    __shared__ unsigned hist[4096];
+    __shared__ unsigned cu[CAP];
+    __shared__ int cj[CAP];
+    __shared__ unsigned s_pre, s_want, s_cnt;
+    __shared__ int c_gt, c_eq, c_cand;
+    const int q = blockIdx.x, n = p0 + q + 1, tid = threadIdx.x;
+    if (n <= kTopKeys) { if (tid == 0) nsel[q] = 0; return; }
+    const float* r = sc + size_t(q) * ld;
+    int* L = list + size_t(q) * kTopKeys;
+    // (the bin of a histogram of nb bins holding the want-th largest, from the top: one thread)
+    auto pick = [&](int nb, unsigned want, unsigned pre, int shift) {
+        unsigned cum = 0;
+        for (int bin = nb - 1; bin >= 0; --bin) {
+            if (cum + hist[bin] >= want) { s_want = want - cum; s_pre = pre | (unsigned(bin) << shift); s_cnt = hist[bin]; return; }
+            cum += hist[bin];
+        }
+    };
+    for (int i = tid; i < 4096; i += 1024) hist[i] = 0;
+    if (tid == 0) { c_gt = 0; c_eq = 0; c_cand = 0; }
+    __syncthreads();
+    for (int j = tid; j < n; j += 1024) atomicAdd(&hist[ix_key(r[j]) >> 20], 1u);
+    __syncthreads();
+    if (tid < 32) {   // (warp 0: 128 bins a lane from the top, a scan of the lanes' sums, then the lane holding it)
+        unsigned part = 0;
+        for (int b = 0; b < 128; ++b) part += hist[4095 - (tid * 128 + b)];
+        unsigned incl = part;
+        for (int o = 1; o < 32; o <<= 1) { const unsigned v = __shfl_up(incl, o, 32); if (tid >= o) incl += v; }
+        const unsigned excl = incl - part;
+        if (excl < kTopKeys && incl >= kTopKeys) {
+            unsigned cum = excl;
+            for (int b = 0; b < 128; ++b) {
+                const int bin = 4095 - (tid * 128 + b);
+                if (cum + hist[bin] >= kTopKeys) { s_want = kTopKeys - cum; s_pre = unsigned(bin) << 20; s_cnt = hist[bin]; break; }
+                cum += hist[bin];
+            }
+        }
+    }
+    __syncthreads();
+    int shift = 20;
+    unsigned mask = 0xFFF00000u;
+    while (s_cnt > CAP && shift > 0) {   // (the bin is too big for LDS: narrow it over the row)
+        const int wb = shift >= 8 ? 8 : shift;
+        shift -= wb;
+        const unsigned pre = s_pre;
+        for (int i = tid; i < (1 << wb); i += 1024) hist[i] = 0;
+        __syncthreads();
+        for (int j = tid; j < n; j += 1024) { const unsigned u = ix_key(r[j]); if ((u & mask) == pre) atomicAdd(&hist[(u >> shift) & ((1u << wb) - 1)], 1u); }
+        __syncthreads();
+        if (tid == 0) pick(1 << wb, s_want, pre, shift);
+        mask |= ((1u << wb) - 1) << shift;
+        __syncthreads();
+    }
+    const unsigned bpre = s_pre, cnt = s_cnt;
+    const bool fits = cnt <= CAP;   // (false only when every bit is resolved: ties at the line)
+    const unsigned take0 = s_want;
+    for (int j = tid; j < n; j += 1024) {
+        const unsigned u = ix_key(r[j]), m = u & mask;
+        if (m > bpre) L[atomicAdd(&c_gt, 1)] = j;
+        else if (m == bpre) {
+            if (fits) { const int e = atomicAdd(&c_cand, 1); cu[e] = u; cj[e] = j; }
+            else { const int e = atomicAdd(&c_eq, 1); if (unsigned(e) < take0) L[kTopKeys - take0 + e] = j; }
+        }
+    }
+    if (!fits) { if (tid == 0) nsel[q] = kTopKeys; return; }
+    __syncthreads();
+    const int nc = c_cand;
+    while (shift > 0) {   // (the rest in LDS, 8 bits a pass)
+        const int wb = shift >= 8 ? 8 : shift;
+        shift -= wb;
+        const unsigned pre = s_pre;
+        for (int i = tid; i < (1 << wb); i += 1024) hist[i] = 0;
+        __syncthreads();
+        for (int e = tid; e < nc; e += 1024) if ((cu[e] & mask) == pre) atomicAdd(&hist[(cu[e] >> shift) & ((1u << wb) - 1)], 1u);
+        __syncthreads();
+        if (tid == 0) pick(1 << wb, s_want, pre, shift);
+        mask |= ((1u << wb) - 1) << shift;
+        __syncthreads();
+    }
+    const unsigned key = s_pre, take_eq = s_want;
+    for (int e = tid; e < nc; e += 1024) {
+        const unsigned u = cu[e];
+        if (u > key) L[atomicAdd(&c_gt, 1)] = cj[e];
+        else if (u == key) { const int x = atomicAdd(&c_eq, 1); if (unsigned(x) < take_eq) L[kTopKeys - take_eq + x] = cj[e]; }
+    }
+    if (tid == 0) nsel[q] = kTopKeys;
+}
+// (M5_IX_TOPK_OLD: the four-trip selection)
+inline bool ix_topk_old() { static const bool o = std::getenv("M5_IX_TOPK_OLD") != nullptr; return o; }
 // (M5_GDP_RPT: state rows a thread in the walk, 1, 2 or 4; default 4. 1 is the first kernel)
 inline int gdp_rpt() { static const int r = std::getenv("M5_GDP_RPT") ? std::atoi(std::getenv("M5_GDP_RPT")) : 4; return r; }
 // the delta product of a chunk of T tokens: prep (pbuf: room for pmax chunk x head blocks of kPrF) and seq by groups
