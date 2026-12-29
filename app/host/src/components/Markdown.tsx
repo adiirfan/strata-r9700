@@ -8,11 +8,12 @@ import { codePreview } from '../lib/code-preview';
 import { codeLanguageLabel } from '../lib/code-language';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { SyntaxCode } from './SyntaxCode';
-import { Icon } from './ui';
+import { Dialog, Icon, IconBtn } from './ui';
 import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
-import { splitLinks } from '../lib/autolink';
+import { inlineParts, splitLinks } from '../lib/autolink';
+import { closesFence, openFence, type MarkdownFence } from '../lib/markdown-fence';
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
     js: 'JS', jsx: 'JS', mjs: 'JS', cjs: 'JS',
@@ -95,8 +96,14 @@ function renderFileSpan(info: InlineFileRef, key: number | string, rawPath: stri
       {info.loc ? <span className="md-file__loc">{info.loc}</span> : null}
     </code>);
 }
+function renderInlineCode(code: string, key: number | string, handlers?: FileClickHandlers): ReactNode {
+    const fileRef = parseInlineFileRef(code);
+    if (fileRef)
+        return renderFileSpan(fileRef, key, code, fileRef.dir ? code : undefined, handlers);
+    return <code key={key} className="md-code">{code}</code>;
+}
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
-    return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
+    return inlineParts(text).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
         if (image) {
             const plan = imagePlan(image[2], imageSession);
@@ -109,15 +116,12 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
                 } }}>{image[1] || plan.href}</a>;
             return <Fragment key={i}>{image[1] || part}</Fragment>;
         }
-        if (part.startsWith('`') && part.endsWith('`')) {
-            const inner = part.slice(1, -1);
-            const fileRef = parseInlineFileRef(inner);
-            if (fileRef)
-                return renderFileSpan(fileRef, i, inner, fileRef.dir ? inner : undefined, handlers);
-            return <code key={i} className="md-code">{inner}</code>;
-        }
+        if (part.startsWith('`') && part.endsWith('`'))
+            return renderInlineCode(part.slice(1, -1), i, handlers);
         if (part.startsWith('**') && part.endsWith('**'))
             return <strong key={i}>{part.slice(2, -2)}</strong>;
+        if (part.startsWith('~~') && part.endsWith('~~') && part.length > 4)
+            return <del key={i}>{part.slice(2, -2)}</del>;
         if (part.startsWith('*') && part.endsWith('*'))
             return <em key={i}>{part.slice(1, -1)}</em>;
         const link = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
@@ -147,6 +151,24 @@ function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSess
 }
 /** Text with its inline marks and, outside code spans, its math (#3268). Math is cut out first: a * or _ inside a formula is not emphasis. */
 function inline(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
+    // A triple-backtick run at the start of a line can also be the opener of an inline code span.
+    const leading = /^[ \t]*(\x60{3,})/.exec(text);
+    if (leading) {
+        const openingEnd = leading[0].length;
+        const rest = text.slice(openingEnd);
+        for (const run of rest.matchAll(/\x60+/g)) {
+            if (run[0].length !== leading[1].length) continue;
+            const code = rest.slice(0, run.index);
+            return <>
+                {leading[0].slice(0, -leading[1].length)}
+                {renderInlineCode(code, 'leading-code', handlers)}
+                {inlineText(rest.slice(run.index + run[0].length), onOpenLink, imageSession, handlers)}
+            </>;
+        }
+    }
+    return inlineText(text, onOpenLink, imageSession, handlers);
+}
+function inlineText(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
     if (!hasMath(text))
         return inlineMarks(text, onOpenLink, imageSession, handlers);
     return text.split(/(`[^`]+`)/g).map((chunk, c) => {
@@ -184,45 +206,53 @@ export function failedCall(lines: string[], at: number): { raw: string; end: num
     const raw = out.join('\n');
     return /<function=|<parameter=/.test(raw) ? { raw: raw.trim(), end, rest } : null;
 }
+const THEMATIC_BREAK = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 /** Does this line continue the paragraph above it, or does it start a block of its own? */
 export function continuesParagraph(lines: string[], at: number): boolean {
     const line = lines[at];
-    if (!line.trim() || /^\s*```/.test(line) || failedCall(lines, at) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
+    if (!line.trim() || openFence(line) || failedCall(lines, at) || THEMATIC_BREAK.test(line) || /^(#{1,6})\s+(.+)$/.test(line) || /^\s*[-*+]\s+\S/.test(line) || /^\s*\d+[.)]\s+\S/.test(line) || /^>\s?/.test(line))
         return false;
     if (line.includes('|') && at + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[at + 1]))
         return false;
     return !displayBlock(lines, at);
 }
-const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
+const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, incomplete, preview, onPreview, onClosePreview }: {
     language: string;
     code: string;
     lineCount: number;
+    incomplete?: boolean;
     preview: PreviewArtifact | null;
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
 }) {
     useStore(s => s.language);
-    const [wrap, setWrap] = useState(false);
+    const [wrap, setWrap] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(max-width: 680px)').matches);
+    const [expanded, setExpanded] = useState(false);
     const displayLang = codeLanguageLabel(language) || tr('code');
     const multiLine = lineCount >= 6;
+    const wrapButton = <button type="button" className="st-btn st-code__wrap" aria-pressed={wrap}
+        aria-label={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} title={tr(wrap ? 'Unwrap lines' : 'Wrap lines')}
+        onClick={() => setWrap(v => !v)}>{tr('Wrap')}</button>;
+    const copy = <CopyBtn text={code} label="Code" title="Copy code" size={15} showLabel/>;
+    const source = <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap} highlight={!incomplete}/>;
     return (<div className="st-code" data-wrapped={wrap || undefined}>
       <div className="st-code__head">
         <span className="st-code__lang">
-          <i className="st-code__dot" aria-hidden="true"/>
-          <span className="st-code__name">{displayLang}</span>
-          {lineCount >= 4 ? <small className="st-code__lines">{tr('{0} lines', [lineCount])}</small> : null}
+          <span className="st-code__name" title={displayLang}>{displayLang}</span>
+          {incomplete ? <small className="st-code__partial">{tr('Incomplete')}</small> : lineCount >= 4 ? <small className="st-code__lines">{tr('{0} lines', [lineCount])}</small> : null}
         </span>
         <span className="st-code__actions">
-          {lineCount >= 2 ? (<button type="button" className={`st-btn st-btn--icon st-code__wrap${wrap ? ' is-on' : ''}`} data-open={wrap || undefined} aria-pressed={wrap} aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'} title={wrap ? 'Unwrap lines' : 'Wrap lines'} onClick={() => setWrap(v => !v)}>
-              <Icon name={wrap ? 'contract' : 'expand'} size={15}/>
-            </button>) : null}
+          {wrapButton}
+          <IconBtn name="expand" size={15} title={tr('Expand code')} onClick={() => setExpanded(true)}/>
           {tr(preview && onPreview ? <CodePreviewBtn artifact={preview} onPreview={onPreview} onClose={onClosePreview}/> : null)}
-          <CopyBtn text={code} label="Code" title="Copy code" size={15}/>
+          {copy}
         </span>
       </div>
-      <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
+      {source}
+      {expanded && <Dialog open wide title={displayLang} className="code-reader"
+        headerActions={<>{wrapButton}{copy}</>} onClose={() => setExpanded(false)}>{source}</Dialog>}
     </div>);
-}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
+}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.incomplete === b.incomplete && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
 function listIndent(line: string): number {
     let n = 0;
     for (let k = 0; k < line.length; k++) {
@@ -290,15 +320,16 @@ export function splitMarkdownSegments(text: string): string[] {
     if (lines.length < 16)
         return [lines.join('\n')];
     let mathHoldFrom = lines.length;
-    let fenceCheck = false;
+    let fenceCheck: MarkdownFence | null = null;
     let openMathDelim = '';
     let openMathLine = -1;
     for (let k = 0; k < lines.length; k++) {
         const raw = lines[k];
-        if (/^\s*```/.test(raw)) {
-            fenceCheck = !fenceCheck;
+        if (fenceCheck) {
+            if (closesFence(raw, fenceCheck)) fenceCheck = null;
             continue;
         }
+        fenceCheck = openFence(raw);
         if (fenceCheck)
             continue;
         const trimmed = raw.trim();
@@ -328,25 +359,28 @@ export function splitMarkdownSegments(text: string): string[] {
     const segments: string[] = [];
     let segStart = 0;
     let segChars = 0;
-    let inFence = false;
+    let inFence: MarkdownFence | null = null;
     let inToolCall = false;
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        if (/^\s*```/.test(line)) {
-            inFence = !inFence;
+        if (inFence) {
+            if (closesFence(line, inFence)) inFence = null;
             segChars += line.length + 1;
             continue;
         }
-        if (!inFence) {
-            if (!inToolCall && /^\s*<tool_call>/.test(line)) {
-                if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
-                    inToolCall = true;
-            }
-            else if (inToolCall && line.includes('</tool_call>')) {
-                inToolCall = false;
-            }
+        inFence = openFence(line);
+        if (inFence) {
+            segChars += line.length + 1;
+            continue;
         }
-        if (i > segStart && i < mathHoldFrom && !inFence && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
+        if (!inToolCall && /^\s*<tool_call>/.test(line)) {
+            if (!line.includes('</tool_call>', line.indexOf('<tool_call>') + 11))
+                inToolCall = true;
+        }
+        else if (inToolCall && line.includes('</tool_call>')) {
+            inToolCall = false;
+        }
+        if (i > segStart && i < mathHoldFrom && !inToolCall && line.trim() !== '' && lines[i - 1].trim() === '' && segChars >= 600) {
             segments.push(lines.slice(segStart, i).join('\n'));
             segStart = i;
             segChars = 0;
@@ -362,6 +396,7 @@ interface MarkdownProps {
     onOpenLink?: (url: string) => void;
     /** Where an HTML or Markdown code block can be shown in the sidebar: the message it belongs to, and the handlers that open and close a preview. */
     previewId?: string;
+    incomplete?: boolean;
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
     /** The chat whose folder a picture path in the answer is read from (the host serves only files inside it). */
@@ -386,16 +421,18 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i++;
             continue;
         }
-        if (/^\s*```/.test(line)) {
-            const language = line.trim().slice(3);
+        const fence = openFence(line);
+        if (fence) {
+            const language = fence.info;
             const body: string[] = [];
             const key = i++;
-            while (i < lines.length && !/^\s*```/.test(lines[i]))
+            while (i < lines.length && !closesFence(lines[i], fence))
                 body.push(lines[i++]);
             i++;
             const code = body.join('\n');
-            const preview = previewId && onPreview ? codePreview(previewId, language, code) : null;
-            nodes.push(<CodeFenceBlock key={key} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
+            const partial = i > lines.length;
+            const preview = !partial && previewId && onPreview ? codePreview(previewId, language, code) : null;
+            nodes.push(<CodeFenceBlock key={key} incomplete={partial} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
             continue;
         }
         const call = failedCall(lines, i);
@@ -417,8 +454,13 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
         }
         const heading = line.match(/^(#{1,6})\s+(.+)$/);
         if (heading) {
-            const Tag = heading[1].length <= 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
+            const Tag = heading[1].length === 1 ? 'h1' : heading[1].length === 2 ? 'h2' : heading[1].length === 3 ? 'h3' : 'h4';
             nodes.push(<Tag key={i}>{tr(inline(heading[2], onOpenLink, imageSession, fileHandlers))}</Tag>);
+            i++;
+            continue;
+        }
+        if (THEMATIC_BREAK.test(line)) {
+            nodes.push(<hr className="md-hr" key={i}/>);
             i++;
             continue;
         }
@@ -442,7 +484,9 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
                 rows.push(cells(lines[i++]));
-            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
+            nodes.push(<div className="chat-table" key={key}>
+              <CopyBtn text={() => [header,...rows].map(row => row.join('\t')).join('\n')} label="Table" title="Copy table" size={14} showLabel buttonLabel="Copy table"/>
+              <div className="md-table-wrap" tabIndex={0} role="region" aria-label={tr('Table')}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div></div>);
             continue;
         }
         if (/^>\s?/.test(line)) {

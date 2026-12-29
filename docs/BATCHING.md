@@ -202,6 +202,10 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   read the conversation (140 of 173).
 - **More requests than slots** wait for a free one (`/metrics` -> `live.slots` shows each slot: idle, reading or
   decoding, its tokens and tok/s; `live.running` the requests in flight).
+- **Monitor in-flight work with `live.running`.** A long solo read can report `live.state: "reading"`,
+  `live.running: 1` and `live.outside_slots: 1` while every batch slot is idle. `live.outside_slots` is the
+  in-flight count minus the number of non-idle batch slots, floored at zero. It includes requests on the
+  solo path and ones waiting for a slot.
 - **Each admission** reads the request's prompt through the usual prompt path (prompt cache and conversation
   checkpoints included) and produces its first token there; the state is then copied into the slot. Admissions
   are taken one at a time, and **the slots decode between the prompt's chunks**: after each chunk (`--prefill`,
@@ -227,7 +231,10 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
 - **A long prompt gives way to a short one** (#656's cooperative preemption): when a request with a prompt under
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
-  same chunks (at most twice per request).
+  same chunks. The HTTP server allows two give-ways per request by default. To allow more, set
+  `STRATA_YIELDS_MAX` in the server process environment before startup. Use `0` to disable give-way;
+  invalid or negative values use the default. A higher limit lets more short turns through but can
+  delay a long read when short requests keep arriving.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
@@ -654,6 +661,8 @@ Not done: the hand-off of a batch window between stages (`§7f` of the paralleli
 this; it can emit a wrong token from time to time and is listed for later.
 
 ## Exactness
+
+For the full single-chat and spilled-card determinism promises — including unified `--deterministic` / `STRATA_REPEATABLE=1` and the per-card lossless-drafting table — see [DETERMINISM.md](DETERMINISM.md).
 
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150

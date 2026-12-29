@@ -44,9 +44,15 @@ engine package. Otherwise [build the image yourself](DOCKER.md#build-it-yourself
 
 ## What you need
 
-- **Linux**, for example Ubuntu 24.04, with Intel's GPU driver: the `xe` or `i915` kernel driver plus the compute runtime and
+- **Linux**, for example Ubuntu 24.04 or 26.04, with Intel's GPU driver: the `xe` or `i915` kernel driver plus the compute runtime and
   Level Zero. On Ubuntu: `intel-opencl-icd libze1 libze-intel-gpu1`, or follow Intel's
-  [client GPU guide](https://dgpu-docs.intel.com/driver/client/overview.html).
+  [client GPU guide](https://dgpu-docs.intel.com/driver/client/overview.html). For Linux SYCL engine packages built with
+  oneAPI 2026.2.1+ (including `0.1.94`+ for Battlemage), install **`libze1` 1.34 or newer** and **`intel-opencl-icd`
+  (`compute-runtime`) 26.44 or newer** (`strata doctor` checks these versions). Older `libze1` loaders (such as 1.20.6 on
+  Debian 13) can fail at startup with `level_zero backend failed with error: 44`; when neither `SYCL_UR_USE_LEVEL_ZERO_V2`
+  nor `UR_LOADER_USE_LEVEL_ZERO_V2` is set, the server automatically retries once with both set to `0` (slower decode than
+  the v2 adapter, so upgrading `libze1` is still recommended). Older `compute-runtime` (such as 26.35) reserves more VRAM
+  internally and can reduce resident-serving headroom on Battlemage.
 - **The CPU and the model folder.** The CPU does not need AVX-512. A Ryzen 3000-5000 or an Intel Core 12th-14th generation runs the
   experts that do not fit on the card with AVX2 (measured on an A750 with a Ryzen 5 5600X, [INTEL.md](INTEL.md)). This applies to
   model folders that contain `native_experts.txt` (IQ3_XXS, IQ3_S, NVFP4, Unsloth). An older Q2_0 folder has no such file, and its
@@ -237,6 +243,15 @@ Running on Windows:
     - **Opt-in `--turbo` (`dflash2`):** `2,536.7 tok/s` prompt / `198.9 tok/s` gen at 4K; `2,335.4` (`2,306.0` prose) / `188.1 tok/s` prose (`118.1` synthetic) at 32K; `2,315.9` / `202.2 tok/s` at 64K; `2,035.7` (`1,977.6` prose) / `186.2 tok/s` prose (`92.5` synthetic) at 128K (`20.86 GiB` peak VRAM, `10.3 GiB` free headroom, `0.08 GiB` shared).
 
 Note: `windows-x86_64-sycl` packages both `strata-engine.exe` (`tools/packaging/build_sycl_windows.py`) and `strata-inkling.exe` natively on Windows 11 without Docker or WSL2. WSL2 with an Arc was also used by an earlier Linux tester, though Linux `setup_intel.py` cannot read `/sys/class/drm` inside WSL2.
+
+### Qwen4-35B-A3B (`q4_lite` package shape) on Windows
+
+The Windows SYCL package for Qwen4-35B-A3B (unified `strata` binary, replacing the retired standalone `strata-q4-lite` executable) is compiled ahead of time, with no SPIR-V fallback, so it only starts on a card it was
+built for. The 0.1.78 package covers `bmg-g31` (Arc Pro B70 / B65), the cards the maintainers test on. From 0.1.79 the package also
+carries `bmg-g21` (B580 / B570 / B50 / B60): the engine already ran AOT `bmg-g21` on real G21 hardware under Linux (the two B60 rows
+below), and the Windows enablement is community-contributed and **not yet measured on a G21 card on Windows** - first B580 reports
+are welcome under [Reporting a problem](#reporting-a-problem). A-series cards stay on the 0.1.74 package; a card the package does
+not name is never offered it.
 
 ## Reporting a problem
 

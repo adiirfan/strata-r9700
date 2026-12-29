@@ -9,6 +9,8 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/spec/window_rule.hpp"
+#include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -34,6 +36,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -216,6 +219,9 @@ bool mtp_shared_branch_enabled() {
 #else
     if (const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH"); v != nullptr && v[0] != '\0')
         return std::atoi(v) != 0;
+    // #11647: Alchemist (Arc A770, ACM != BMG) keeps single-stream MTP (shared branch off).
+    if (strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Alchemist)
+        return false;
     return !strata::core::device_unified_memory();
 #endif
 }
@@ -418,6 +424,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > strata::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    if (max_t > strata::kernels::kFusedGrMaxT) { err = "mtp: the draft layer keeps at most 8 rows (a wider window is caught up by draft_long)"; return false; }
     if (shared != nullptr) {
         if (shared->device_ != device_ || shared->g_ != &g || shared->dense_ == nullptr ||
             shared->experts_ == nullptr || shared->rt_dir_ != rt_dir) {
@@ -620,7 +627,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             if (fmt == "native") {
 #endif
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
-                    err = "mtp: experts.txt geometry does not match the model";
+                    err = "mtp: experts.txt geometry does not match the model (sidecar " +
+                          mtp_geometry_text(f_ne, f_embd, f_ff) + "; model " +
+                          mtp_geometry_text(g.n_expert, g.n_embd, g.n_ff) + ")";
                     return false;
                 }
                 if (!strata::kernels::native_expert_supported(gu_type, d_type, g.n_embd, g.n_ff)) {
@@ -645,6 +654,17 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         if (!q4s_experts_) {
 #endif
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
+        {
+            if (FILE* pf = std::fopen((rt_dir + "/experts.bin").c_str(), "rb")) {
+                char hdr[16] = {};
+                const size_t got = std::fread(hdr, 1, 15, pf);
+                std::fclose(pf);
+                if (got >= 15 && std::memcmp(hdr, "strata-pack-map", 15) == 0) {
+                    err = "mtp: mapped pack files (qwen4_direct.py) are not supported on SYCL; prepare with tools/iq_pack.py";
+                    return false;
+                }
+            }
+        }
         uint64_t actual_bytes = 0;
         if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
         if (actual_bytes != bytes) {
@@ -686,7 +706,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
+    // #8914: not on integrated Xe2 (Lunar Lake): the cached Q8 copies halved MTP acceptance on an Arc 140V
     if(owns_weights_&&!q4_&&strata::kernels::b60_mtp_q8_cache_requested()&&
+       !dpct::get_in_order_queue().get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)&&
        (strata::core::kCompiledGeometry.n_embd==2560||
         strata::intel_gpu_gen(dpct::get_in_order_queue().get_device())==strata::IntelGpuGen::Battlemage)){
       size_t cache_bytes=0;int cache_count=0;
@@ -724,19 +746,23 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
+    // A7 (#10588): when window >= max_cells (e.g. <= 32,768 context), use -1 (fully resident in VRAM) instead of 0
+    // so KV streaming never puts the drafter into kv_mode == 1 (which the drafter never resolves).
+    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : -1;
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
     // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
+    // The MTP drafter has no QSA indexer (`with_indexer = false`), so skip allocating the full `idx_pooled` table
+    // even in non-ring (resident, ring = -1 fallback, or STRATA_KV_RING_OFF) layouts.
+    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
     if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                              sb, dpct::get_in_order_queue())) != 0) {
         err = "mtp: the K/V state does not fit"; return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring, nullptr, nullptr, -1, false) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
         /*
@@ -746,12 +772,12 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         sycl::free(state_arena_, dpct::get_in_order_queue());
         st_ = QsaState{};
         ring = -1;   // fully resident
-        sb = qsa_state_bytes(g, max_cells, false, ring);
+        sb = qsa_state_bytes(g, max_cells, false, ring, false, true, false, false);
         if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                                  sb, dpct::get_in_order_queue())) != 0) {
             err = "mtp: the K/V state does not fit"; return false;
         }
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring, nullptr, nullptr, -1, false) == 0) { err = "mtp: state init failed"; return false; }
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
@@ -1223,8 +1249,11 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
-        native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
-        native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        if (!qwen4_xe2_w3_try_rmsnorm_q8_1(emb_, nullptr, f32("pre_fc_norm_embedding.weight"), en_, xq_,
+                                           T, (int) N, EPS, cs)) {
+            native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+            native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        }
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
@@ -1253,8 +1282,20 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
         }
         // ---- attention: K/V into the layer's own cache
         if(!b60_attn_q8)native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
-        native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        bool kv_jobs_ok = false;
+        if (qwen4_xe2_w3_gemm_jobs_enabled(cs) && wt_k_proj == wt_v_proj &&
+            !(wt_k_proj == 8 && (strata::kernels::b60_has_mtp_q8_cache(wp_k_proj) ||
+                                 strata::kernels::b60_has_mtp_q8_cache(wp_v_proj)))) {
+            const Qwen4W3GemmJob kv_jobs[2] = {
+                {static_cast<const uint8_t*>(wp_k_proj), kcur_, (int) (NKV * HD)},
+                {static_cast<const uint8_t*>(wp_v_proj), vcur_, (int) (NKV * HD)},
+            };
+            kv_jobs_ok = qwen4_xe2_w3_try_gemm_jobs(wt_k_proj, kv_jobs, 2, mixed_, T, (int) N, cs);
+        }
+        if (!kv_jobs_ok) {
+            native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
+            native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
+        }
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
         // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
@@ -1334,24 +1375,34 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         // ---- dense attention over every cell
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
-        if (fuse_nr) {
-            native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
-                                     (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
-        } else {
-            /*
-            DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
-            if (DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                    qcur_, (size_t)HD * 4, qfull_, (size_t)HD * 2 * 4,
-                    (size_t)HD * 4, (size_t)(T * NH), dpct::device_to_device,
-                    *cs)) != 0) {
-                err = "mtp: q split failed";
-                return false;
+        const bool w3_kvq =
+            (T == 1) && qwen4_xe2_w3_kvpack_enabled(cs) &&
+            rope_scaling().type == RopeScalingType::None &&
+            qwen4_xe2_w3_prewarm_kvpack((int) s.n_rot, rope_scaling().freq_base,
+                                         (int) std::max<double>(262144.0, rope_scaling().orig_ctx), cs) &&
+            qwen4_xe2_w3_try_kvpack_q(qfull_, (int) (NH * 2 * HD), (int) (2 * HD),
+                                      f32("self_attn.q_norm.weight"), qcur_, T, (int) NH, (int) HD,
+                                      (int) s.n_rot, EPS, pos, cs);
+        if (!w3_kvq) {
+            if (fuse_nr) {
+                native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
+                                         (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
+            } else {
+                /*
+                DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous memcpy
+                API. While the origin API might be synchronous, it depends on the
+                type of operand memory, so you may need to call wait() on event
+                return by memcpy API to ensure synchronization behavior.
+                */
+                if (DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
+                        qcur_, (size_t)HD * 4, qfull_, (size_t)HD * 2 * 4,
+                        (size_t)HD * 4, (size_t)(T * NH), dpct::device_to_device,
+                        *cs)) != 0) {
+                    err = "mtp: q split failed";
+                    return false;
+                }
+                norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
             }
-            norm_rope(qcur_, f32("self_attn.q_norm.weight"), (int) (T * NH), (int) HD, pos, cs);
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
@@ -1391,9 +1442,11 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         nsw.q8_1 = xq_; nsw.x_q8_1=b60_ffn_q8?xq_:nullptr;   // routed experts retain their original Q8_0 input
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
-        static const bool fuse_head_gr = [] {
+        const bool fuse_head_gr = [&] {
             const char* v = std::getenv("STRATA_FUSE_HEAD_GR");
-            return v != nullptr && std::atoi(v) != 0;
+            if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+            // #11647: Alchemist (Arc A770, ACM != BMG) defaults STRATA_FUSE_HEAD_GR=1.
+            return strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist;
         }();
         static const bool head_mix_multi_on = [] {
 #if defined(STRATA_USE_HIP)
@@ -1815,14 +1868,9 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
         }
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
+        // #11647: wait for the host-to-device copy before stack-local `rec` is destroyed on return.
         if (DPCT_CHECK_ERROR(cs_->memcpy(pf_dev_, rec.data(),
-                                         rec.size() * sizeof(int32_t))) != 0) {
+                                         rec.size() * sizeof(int32_t)).wait()) != 0) {
             err = "mtp prefill: the input records upload failed";
             return false;
         }
@@ -1998,8 +2046,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    // #11530: wire opt-in STRATA_MTP_CONF_TAU cumulative stop rule in SYCL MTP drafter (default 0 = off).
+    static const float conf_tau = strata::spec::parse_mtp_tau(std::getenv("STRATA_MTP_CONF_TAU"));
+    strata::spec::mtp_round_cum_tau() = conf_tau;
     int n = 0;
-    if (min_p <= 0.0f && max_steps > 0) {
+    if (min_p <= 0.0f && conf_tau <= 0.0f && max_steps > 0) {
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
             /*
@@ -2107,7 +2158,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
-        for (int j = 1; j < max_steps && pj >= min_p; ++j) {
+        float cum_p = 1.0f;
+        for (int j = 1; j < max_steps && strata::spec::mtp_continue_draft(pj, min_p, conf_tau, cum_p); ++j) {
             if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                     *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
                 /*
@@ -2153,6 +2205,31 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+// The CUDA engine's MtpDrafter::draft_long (src/core/mtp.cpp), for the wide lookup windows of STRATA_KQP_B70=1.  The
+// drafter keeps at most kVerifyNarrowT rows (its graphs and its hyper-connection argument arrays are built for 8); a
+// window with more rows is caught up in parts.  Up to max_t() rows nothing differs from draft().
+bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                            float* probs, float min_p, int* n_drafts) {
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
+        err = "mtp: draft arguments out of range";
+        return false;
+    }
+    if (a < max_t_) return draft(std::min(T, max_t_), tokens, p, a, drafts, err, probs, min_p, n_drafts);
+    // the window's rows: the bound buffer, or the rows draft() would stage from
+    const float* rows = (src_R_ != nullptr && src_R_ != window_R_) ? src_R_ : window_R_;
+    if (rows == nullptr) { err = "mtp: no window rows bound"; return false; }
+    // rows 0..a-1 at cells p..p+a-1 (what the round's catch-up writes); synchronous here, so the staged input records
+    // are consumed before this call returns
+    if (!prefill(rows, tokens, a, p, err, true)) return false;
+    // row a as a one-row round: stage_source_R copies its residual row into the bound buffer's row 0 (row a >= max_t
+    // of the same buffer: the two never overlap), after the catch-up above has read row 0 on the same stream
+    const float* saved = src_R_;
+    src_R_ = rows + (size_t) a * (size_t) (g_->hc * g_->n_embd);
+    const bool ok = draft(1, tokens + a, p + a, 0, drafts, err, probs, min_p, n_drafts);
+    src_R_ = saved;
+    return ok;
 }
 
 bool MtpDrafter::stage_source_R(int T, std::string &err) try {
@@ -2417,6 +2494,7 @@ bool MtpDrafter::draft_first(int T, const float *R_row, int32_t token,
                              int64_t cell, int32_t *drafts, std::string &err,
                              float *probs, float min_p, int *n_drafts) try {
     const OnDevice on_device(device_);
+    T = std::min(T, max_t_);   // the drafter keeps at most max_t_ (<= kVerifyNarrowT) rows; a wider lookup window (KQP_B70) only needs row 0 here
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)

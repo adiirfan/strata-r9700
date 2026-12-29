@@ -885,6 +885,299 @@ void unit_tests() {
             check(exact, "Stage 3A LineNumPieceScanner decodes GPT-2 âĨĴ arrow pieces and triggers line_sam");
         }
     }
+    // Sparse vs dense reset parity: multi-round append -> propose -> reset matches a fresh drafter bit-for-bit,
+    // across v2=true/false, sparse (<12.5%) vs dense (>=12.5%) fallback, duplicate-trigram churn, and SAM -> hash fallback.
+    {
+        const bool saved_v2 = SuffixDrafter::v2_default();
+        const bool saved_sam = SuffixDrafter::sam_default();
+        auto check_parity = [](SuffixDrafter& reused, const std::vector<int32_t>& seq, size_t cap, const char* label) {
+            SuffixDrafter fresh(3, 32, cap);
+            reused.append(seq.data(), seq.size());
+            fresh.append(seq.data(), seq.size());
+            int32_t out_r[32] = {}, out_f[32] = {};
+            const int kr = reused.propose(16, out_r);
+            const int kf = fresh.propose(16, out_f);
+            bool same = (kr == kf && reused.last_match() == fresh.last_match() && reused.last_source() == fresh.last_source());
+            for (int i = 0; same && i < kr; ++i) {
+                if (out_r[i] != out_f[i]) same = false;
+            }
+            check(same, label);
+        };
+
+        for (bool v2_mode : {true, false}) {
+            SuffixDrafter::set_sam_default(false);
+            SuffixDrafter::set_v2_default(v2_mode);
+
+            // (a) Sparse rounds (<12.5% load on 4096-token / 8192-slot tables) + stale-slot leak check
+            SuffixDrafter sparse(3, 32, 4096);
+            std::vector<std::vector<int32_t>> rounds;
+            for (int r = 0; r < 4; ++r) {
+                std::vector<int32_t> seq;
+                const int32_t base = 1000 + r * 500;
+                for (int i = 0; i < 200; ++i) seq.push_back(base + i);
+                for (int i = 20; i < 28; ++i) seq.push_back(base + i);
+                rounds.push_back(seq);
+                check_parity(sparse, seq, 4096, v2_mode ? "sparse reset parity (v2=true)" : "sparse reset parity (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "sparse reset leaves 0 occupied slots (v2=true)" : "sparse reset leaves 0 occupied slots (v2=false)");
+                // Probing the previous round's suffix after reset must produce no stale hit
+                std::vector<int32_t> probe(seq.begin() + 20, seq.begin() + 28);
+                sparse.append(probe.data(), probe.size());
+                int32_t out[16] = {};
+                check(sparse.propose(16, out) == 0,
+                      v2_mode ? "sparse reset leaks no stale slots (v2=true)" : "sparse reset leaks no stale slots (v2=false)");
+                sparse.reset();
+                check(sparse.occupied_slots() == 0,
+                      v2_mode ? "post-probe sparse reset leaves 0 occupied slots (v2=true)" : "post-probe sparse reset leaves 0 occupied slots (v2=false)");
+            }
+
+            // (b) Dense fallback (>=12.5% load on 512-token / 1024-slot tables) then return to sparse
+            SuffixDrafter dense(3, 32, 512);
+            std::vector<int32_t> heavy;
+            heavy.reserve(420);
+            for (int i = 0; i < 400; ++i) heavy.push_back(5000 + i);
+            for (int i = 50; i < 58; ++i) heavy.push_back(5000 + i);
+            check_parity(dense, heavy, 512, v2_mode ? "dense round parity (v2=true)" : "dense round parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "dense reset leaves 0 occupied slots (v2=true)" : "dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> heavy_probe(heavy.begin() + 50, heavy.begin() + 58);
+            dense.append(heavy_probe.data(), heavy_probe.size());
+            int32_t out[16] = {};
+            check(dense.propose(16, out) == 0,
+                  v2_mode ? "dense reset leaks no stale slots (v2=true)" : "dense reset leaks no stale slots (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "post-probe dense reset leaves 0 occupied slots (v2=true)" : "post-probe dense reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> light;
+            for (int i = 0; i < 60; ++i) light.push_back(9000 + i);
+            for (int i = 10; i < 16; ++i) light.push_back(9000 + i);
+            check_parity(dense, light, 512,
+                         v2_mode ? "sparse round after dense reset parity (v2=true)" : "sparse round after dense reset parity (v2=false)");
+            dense.reset();
+            check(dense.occupied_slots() == 0,
+                  v2_mode ? "sparse-after-dense reset leaves 0 occupied slots (v2=true)" : "sparse-after-dense reset leaves 0 occupied slots (v2=false)");
+
+            // (c) Duplicate-trigram/6-gram churn (repeated updates to same slot must not leak after reset)
+            std::vector<int32_t> churn;
+            for (int rep = 0; rep < 32; ++rep) {
+                for (int t = 0; t < 8; ++t) churn.push_back(7700 + t);
+                churn.push_back(8800 + rep);
+            }
+            for (int t = 0; t < 6; ++t) churn.push_back(7700 + t);
+            check_parity(sparse, churn, 4096, v2_mode ? "duplicate-key churn parity (v2=true)" : "duplicate-key churn parity (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "churn reset leaves 0 occupied slots (v2=true)" : "churn reset leaves 0 occupied slots (v2=false)");
+            std::vector<int32_t> churn_probe = {7700, 7701, 7702, 7703, 7704, 7705};
+            sparse.append(churn_probe.data(), churn_probe.size());
+            check(sparse.propose(16, out) == 0,
+                  v2_mode ? "duplicate-key churn reset leaks no stale slots (v2=true)" : "duplicate-key churn reset leaks no stale slots (v2=false)");
+            sparse.reset();
+            check(sparse.occupied_slots() == 0,
+                  v2_mode ? "post-churn-probe reset leaves 0 occupied slots (v2=true)" : "post-churn-probe reset leaves 0 occupied slots (v2=false)");
+
+            // (d) Overlapping-history parity: round 2 has a longer history so any stale round-1 position falls strictly
+            // inside round 2's length (catching stale table6_/table_ slots even via propose() alone).
+            {
+                SuffixDrafter ov(3, 32, 4096);
+                std::vector<int32_t> r1;
+                for (int i = 0; i < 40; ++i) r1.push_back(12000 + i);
+                // Put 6-gram {100,101,102,103,104,105} ending at index 45 in round 1
+                const int32_t g6[6] = {100, 101, 102, 103, 104, 105};
+                r1.insert(r1.end(), g6, g6 + 6);
+                r1.push_back(999);
+                ov.append(r1.data(), r1.size());
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-1 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-1 reset leaves 0 occupied slots (v2=false)");
+                // Round 2 puts a 5-token suffix match {900,101,102,103,104,105} at the SAME index 45 (followed by 999),
+                // then repeats {103,104,105} WAYS+1 times so table_ evicts index 45, then ends with g6.
+                // A stale table6_[g6] entry pointing at 45 would match 5 tokens and propose 999 instead of fresh's 200.
+                std::vector<int32_t> r2;
+                for (int i = 0; i < 40; ++i) r2.push_back(15000 + i);
+                const int32_t near_g6[6] = {900, 101, 102, 103, 104, 105};
+                r2.insert(r2.end(), near_g6, near_g6 + 6);
+                r2.push_back(999);
+                for (int rep = 0; rep < SuffixDrafter::WAYS + 2; ++rep) {
+                    r2.push_back(16000 + rep * 4);
+                    r2.push_back(103);
+                    r2.push_back(104);
+                    r2.push_back(105);
+                    r2.push_back(200);
+                }
+                r2.push_back(17000);
+                r2.insert(r2.end(), g6, g6 + 6);
+                SuffixDrafter fresh_ov(3, 32, 4096);
+                ov.append(r2.data(), r2.size());
+                fresh_ov.append(r2.data(), r2.size());
+                int32_t out_o[16] = {}, out_f[16] = {};
+                const int ko = ov.propose(16, out_o);
+                const int kf = fresh_ov.propose(16, out_f);
+                bool same = (ko == kf && ov.last_match() == fresh_ov.last_match() && ov.last_source() == fresh_ov.last_source());
+                for (int j = 0; same && j < ko; ++j) if (out_o[j] != out_f[j]) same = false;
+                check(same, v2_mode ? "overlapping-history propose parity (v2=true)" : "overlapping-history propose parity (v2=false)");
+                ov.reset();
+                check(ov.occupied_slots() == 0,
+                      v2_mode ? "overlapping round-2 reset leaves 0 occupied slots (v2=true)"
+                              : "overlapping round-2 reset leaves 0 occupied slots (v2=false)");
+            }
+        }
+
+        // (e) SAM -> hash fallback transition populates touched lists so subsequent reset() clears all migrated slots
+        SuffixDrafter::set_v2_default(true);
+        SuffixDrafter::set_sam_default(true);
+        {
+            SuffixDrafter sam_to_hash(3, 32, 4096);
+            std::vector<int32_t> seq;
+            for (int i = 0; i < 180; ++i) seq.push_back(3000 + i);
+            for (int i = 40; i < 48; ++i) seq.push_back(3000 + i);
+            sam_to_hash.append(seq.data(), seq.size());
+            sam_to_hash.set_sam_mode(false);
+            check(sam_to_hash.occupied_slots() > 0, "set_sam_mode(false) populates hash table slots");
+            int32_t out[16] = {};
+            check(sam_to_hash.propose(16, out) > 0 && out[0] == 3048,
+                  "set_sam_mode(false) rebuilds hash tables and proposes expected continuation");
+            sam_to_hash.reset();
+            check(sam_to_hash.occupied_slots() == 0,
+                  "reset() after set_sam_mode(false) leaves 0 occupied hash table slots");
+            // Longer round-2 prefix so stale migrated positions from round 1 fall strictly inside round 2's history
+            std::vector<int32_t> probe;
+            for (int i = 0; i < 220; ++i) probe.push_back(21000 + i);
+            probe.insert(probe.end(), seq.begin() + 40, seq.begin() + 48);
+            sam_to_hash.append(probe.data(), probe.size());
+            check(sam_to_hash.propose(16, out) == 0,
+                  "reset() after set_sam_mode(false) clears migrated hash table slots");
+            sam_to_hash.reset();
+            check(sam_to_hash.occupied_slots() == 0,
+                  "post-probe SAM-fallback reset leaves 0 occupied hash table slots");
+            SuffixDrafter::set_sam_default(false);
+            check_parity(sam_to_hash, seq, 4096, "post-SAM-fallback reset round matches fresh drafter");
+        }
+        SuffixDrafter::set_v2_default(saved_v2);
+        SuffixDrafter::set_sam_default(saved_sam);
+    }
+    // 13. Opt-in STRATA_SFX_RAW_GUARD=1 (Table A/B separation + miss_cooldown hysteresis) &
+    //     STRATA_SPEC_MID_SPLICE=1 8-gram long-order index (default-off invariance, non-mutating propose_after).
+    {
+        // 13a. Default-off invariance
+        {
+            SuffixDrafter d;
+            check(!d.raw_guard_enabled() && !d.long8_index_enabled() && d.raw_guard_cooldown() == 0,
+                  "raw_guard and long8_index are default-off");
+        }
+        // 13b. Table A (prompt) bans noisy 3-grams while allowing >=4-grams with >=4 continuation tokens;
+        //      Table B (generated) beats Table A on equal match length and allows 3-gram fast-lock (>=7 cont).
+        {
+            SuffixDrafter d(3, 32, 4096);
+            d.set_raw_guard(true);
+            // Prompt has 3-gram {10,11,12} -> {700..709} (only 3-gram match), AND 4-gram {20,21,22,23} -> {800..809}
+            const std::vector<int32_t> prompt = {
+                1, 10, 11, 12, 700, 701, 702, 703, 704, 705, 706, 707,
+                2, 20, 21, 22, 23, 800, 801, 802, 803, 804, 805, 806, 807
+            };
+            d.append(prompt.data(), prompt.size());
+            d.set_prompt_len(prompt.size());
+            // Query prompt 3-gram {99, 10, 11, 12} -> MUST BE REJECTED under raw_guard (no prompt 3-grams)!
+            const int32_t q3[] = {99, 10, 11, 12};
+            d.append(q3, 4);
+            int32_t out[16] = {};
+            check(d.propose(8, out) == 0, "raw_guard blocks noisy prompt-only 3-gram matches");
+
+            // Query prompt 4-gram {98, 20, 21, 22, 23} -> MUST HIT Table A (prompt 4-gram with >=4 cont)!
+            const int32_t q4[] = {98, 20, 21, 22, 23};
+            d.append(q4, 5);
+            const int k4 = d.propose(6, out);
+            check(k4 == 6 && out[0] == 800 && d.last_source() == 1 && d.last_match() == 4,
+                  "raw_guard accepts prompt 4-gram match with >=4 continuation tokens");
+
+            // Now add same 4-gram {20,21,22,23} inside Table B (generated output) -> {900..907};
+            // Table B MUST beat Table A on equal match length!
+            const int32_t gen_b[] = {97, 20, 21, 22, 23, 900, 901, 902, 903, 904, 905, 906, 907, 96, 20, 21, 22, 23};
+            d.append(gen_b, sizeof(gen_b) / sizeof(gen_b[0]));
+            const int kb = d.propose(6, out);
+            check(kb == 6 && out[0] == 900 && d.last_source() == 1 && d.last_match() == 4,
+                  "raw_guard Table B (generated) beats Table A (prompt) on equal match length");
+
+            // Table B 3-gram fast-lock (>=7 continuation tokens, gen_len >= 8, miss_cooldown == 0)
+            const int32_t gen3[] = {31, 32, 33, 601, 602, 603, 604, 605, 606, 607, 608, 95, 31, 32, 33};
+            d.append(gen3, sizeof(gen3) / sizeof(gen3[0]));
+            const int k3b = d.propose(6, out);
+            check(k3b == 6 && out[0] == 601 && d.last_match() == 3,
+                  "raw_guard Table B 3-gram fast-lock fires when cooldown==0 and cont>=7");
+
+            // Miss cooldown hysteresis: 0-accept miss sets miss_cooldown=2 -> blocks 3-gram & 4-gram,
+            // allows >=5-gram, and 2 tick_raw_guard_round() calls restore cooldown==0!
+            d.observe(k3b, 0, 1);
+            check(d.raw_guard_cooldown() == 2, "raw_guard sets miss_cooldown=2 on 0-accept raw miss");
+            check(d.propose(6, out) == 0, "raw_guard suppresses Table B 3-gram during miss_cooldown");
+
+            // propose_after() MUST NOT mutate miss_cooldown or committed last_source/last_match!
+            const int32_t ext_miss[] = {94, 20, 21, 22, 23};
+            int pm = -1, ps = -1;
+            const int kpa = d.propose_after(ext_miss, 5, 6, out, &pm, &ps);
+            check(kpa == 0 && d.raw_guard_cooldown() == 2,
+                  "raw_guard suppresses 4-gram during cooldown and propose_after preserves cooldown");
+
+            // Strong >=5-gram still passes during cooldown!
+            const int32_t ext_5[] = {97, 20, 21, 22, 23};
+            const int kpa5 = d.propose_after(ext_5, 5, 6, out, &pm, &ps);
+            check(kpa5 == 6 && out[0] == 900 && pm == 5 && d.raw_guard_cooldown() == 2,
+                  "raw_guard allows strong >=5-gram during cooldown without mutating state");
+
+            d.tick_raw_guard_round();
+            check(d.raw_guard_cooldown() == 1, "first tick_raw_guard_round decrements cooldown 2->1");
+            d.tick_raw_guard_round();
+            check(d.raw_guard_cooldown() == 0, "second tick_raw_guard_round restores cooldown 1->0");
+            const int k_rec = d.propose(6, out);
+            check(k_rec == 6 && out[0] == 601, "raw_guard Table B 3-gram recovers after cooldown expires");
+
+            // Positive accept immediately clears cooldown
+            d.observe(k_rec, 0, 1);
+            check(d.raw_guard_cooldown() == 2, "cooldown re-arms on miss");
+            d.observe(k_rec, 2, 1);
+            check(d.raw_guard_cooldown() == 0, "raw_guard clears cooldown immediately on accept >= 1");
+        }
+        // 13c. Batch order (set_prompt_len BEFORE append) matches CLI order (append BEFORE set_prompt_len)
+        {
+            const std::vector<int32_t> p = {5, 6, 7, 8, 9, 400, 401, 402, 403, 404, 405};
+            const std::vector<int32_t> r = {99, 6, 7, 8, 9};
+            SuffixDrafter d_cli(3, 32, 1024), d_bat(3, 32, 1024);
+            d_cli.set_raw_guard(true);
+            d_bat.set_raw_guard(true);
+            d_cli.append(p.data(), p.size()); d_cli.set_prompt_len(p.size()); d_cli.append(r.data(), r.size());
+            d_bat.set_prompt_len(p.size()); d_bat.append(p.data(), p.size()); d_bat.append(r.data(), r.size());
+            int32_t o1[8] = {}, o2[8] = {};
+            const int k1 = d_cli.propose(6, o1), k2 = d_bat.propose(6, o2);
+            check(k1 == 6 && k2 == 6 && o1[0] == 400 && o2[0] == 400 && d_cli.last_match() == d_bat.last_match(),
+                  "raw_guard batch order matches CLI order bit-for-bit");
+        }
+        // 13d. 8-gram long-order index recovers 8-gram match even after flooding 3-gram and 6-gram buckets
+        {
+            SuffixDrafter d8(3, 32, 4096);
+            d8.set_long8_index(true);
+            // Put unique 8-gram {10,11,12,13,14,15,16,17} -> {501,502,503,504}
+            const int32_t g8[] = {10, 11, 12, 13, 14, 15, 16, 17, 501, 502, 503, 504};
+            d8.append(g8, 12);
+            // Flood trailing 6-gram {12,13,14,15,16,17} WAYS+2 times so table6_ and table_ evict g8!
+            for (int i = 0; i < SuffixDrafter::WAYS + 2; ++i) {
+                const int32_t decoy[] = {900 + i, 910 + i, 12, 13, 14, 15, 16, 17, 700 + i, 710 + i, 720 + i, 730 + i};
+                d8.append(decoy, 12);
+            }
+            const int32_t pfx[] = {999, 10, 11, 12, 13};
+            d8.append(pfx, 5);
+            const int32_t extra[] = {14, 15, 16, 17};
+            int32_t out[8] = {};
+            int pm = 0, ps = 0;
+            const int k8 = d8.propose_after(extra, 4, 4, out, &pm, &ps);
+            check(k8 == 4 && out[0] == 501 && out[3] == 504 && pm == 8 && ps == 1,
+                  "long8_index recovers 8-gram propose_after match despite 3-gram & 6-gram eviction");
+            check(d8.last_match() == 0 && d8.last_source() == 0,
+                  "long8_index propose_after does not mutate committed state");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 

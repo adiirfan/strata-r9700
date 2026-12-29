@@ -40,6 +40,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import binary_deps  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import lib_notices  # noqa: E402
 import elf_check  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
@@ -176,11 +177,11 @@ Q4S_TIER_BACKENDS = ("cuda",)
 #: the capability word of a CUDA q4_lite package whose `strata` takes --spec-long-ctx N (oneeng-0232): the Control's main route then runs --spec 3 --spec-long-ctx 3072 (qwen4_family.MAIN_SPEC_DEEP)
 SPEC_LONG_FEATURE = "strata_spec_long_ctx"
 SPEC_LONG_BACKENDS = ("cuda",)
-#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32): only these backends' q4_lite packages may carry the program `strata-q4-lite`.  cuda, sycl and metal packages hold `strata` alone
-#: (every Qwen4 .strata tier runs on it, qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package of another backend that contains it, and the CUDA and SYCL build scripts do not build it.
-#: terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
+#: THE PACKAGING SWITCH of the one-engine decision (owner, 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): the backends whose q4_lite packages may carry the program `strata-q4-lite`: NONE.
+#: Every package holds `strata` alone and every Qwen4 .strata tier runs on it (qwen4_family.Q4LITE_BACKENDS / PACKAGE_PROGRAMS); build() refuses a q4_lite package that contains it, and no build script builds it
+#: (0.2.32 dropped it from cuda, sycl and metal; 0.2.33 still packed it for hip).  terminal/tools/test_qwen4_offered_builds.py pins the three tables to each other.
 Q4LITE_PROGRAM = "strata-q4-lite"
-Q4LITE_PACKAGE_BACKENDS = ("hip",)
+Q4LITE_PACKAGE_BACKENDS: tuple = ()
 
 
 #: the capability word of a q4_lite SYCL package that carries the picture reader `strata-vision`: its main `strata` route reads pictures (qwen4_family.ENGINE_CAPABILITY_FLAGS["main_pictures"]).  A package without the reader
@@ -246,8 +247,8 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
         files = []
         chosen = select(src, entrypoint, tree=tree, include=include or [])
         if shape == Q4_LITE_SHAPE and backend not in Q4LITE_PACKAGE_BACKENDS and any(Path(rel).name.lower() in (Q4LITE_PROGRAM, Q4LITE_PROGRAM + ".exe") for rel in chosen):
-            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14), only {', '.join(Q4LITE_PACKAGE_BACKENDS)} packages carry it; "
-                             "every Qwen4 .strata tier runs on `strata` there")
+            raise SystemExit(f"refusing to package {Q4LITE_PROGRAM} in a {backend} {shape} package: one engine (owner decision 2026-12-14, AMD 2026-12-16), no package carries it "
+                             f"({', '.join(Q4LITE_PACKAGE_BACKENDS) or 'none'}); every Qwen4 .strata tier runs on `strata`")
         for rel in chosen:
             destination = staging / rel
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -261,6 +262,11 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             if bad:
                 raise SystemExit("refusing to package: a program or library looks for libraries in a folder of the build machine (RUNPATH / RPATH), so a PC without them would not start it:\n  "
                                  + "\n  ".join(bad) + "\nBuild with -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' (see tools/packaging/elf_check.py).")
+            if backend == "hip":
+                bad_hip = hip_runtime_check.check_folder(staging)
+                if bad_hip:
+                    raise SystemExit("refusing to package Linux HIP engine with known-broken ROCm runtime (#12253/#12266/#12273/#12278):\n  "
+                                     + "\n  ".join(bad_hip))
         if target.startswith("macos"):
             _refuse_too_new_for_mac(staging)
         component_id = shape_engine.component_id(shape) if shape else ec.COMPONENT_ID     # the engine of a model shape is its own component (strata_control/shape_engine.py)
@@ -425,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-stale-vision", action="store_true",
                     help="package a CUDA picture reader whose BUILD.json vision_archs do not cover the package's archs (it will fail on those cards)")
     ap.add_argument("--no-picture-reader", action="store_true", help="ship a macOS package without strata-vision on purpose (pictures stay off)")
+    ap.add_argument("--hip-probe", action="store_true",
+                    help="with --verify on a Linux HIP package: execute isolated env -i hsa_init() + hipGetDeviceCount() probe")
+    ap.add_argument("--require-gpu", action="store_true",
+                    help="with --verify --hip-probe: fail if /dev/kfd is absent or hipGetDeviceCount() < 1")
     a = ap.parse_args(argv)
     if a.verify:
         try:
@@ -444,6 +454,22 @@ def main(argv: list[str] | None = None) -> int:
             for rel, name in bad:
                 print(f"{a.verify}: REFUSED: {rel} needs {name}, which is neither bundled nor an OS / GPU driver library")
             return 1
+        if component.platform.startswith("linux") and component.backend == "hip":
+            bad_hip = hip_runtime_check.check_folder(a.verify)
+            if bad_hip:
+                for line in bad_hip:
+                    print(f"{a.verify}: REFUSED: {line}")
+                return 1
+            if a.hip_probe:
+                probe_bad, probe_info = hip_runtime_check.probe_folder(a.verify, require_gpu=a.require_gpu)
+                if probe_bad:
+                    for line in probe_bad:
+                        print(f"{a.verify}: REFUSED: {line}")
+                    return 1
+                if probe_info.get("ok"):
+                    print(f"{a.verify}: HIP probe ok (hsa_init=0, hip_devices={probe_info.get('device_count')}, rocr={probe_info.get('rocr_build_id', 'unknown')})")
+                elif probe_info.get("skipped_no_kfd"):
+                    print(f"{a.verify}: HIP probe skipped (/dev/kfd absent)")
         print(f"{a.verify}: ok ({len(component.files)} files, manifest sha256 {package_sha256(a.verify)})")
         return 0
     if a.stamp_vision:

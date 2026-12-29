@@ -23,7 +23,13 @@ public:
     NativeHead(const NativeHead&) = delete;
     NativeHead& operator=(const NativeHead&) = delete;
 
-    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1,
+              bool defer_packed = false);
+    /// A13 (Q4-46 / #11588): materialize deferred STRATA_Q6_PACKED output head copy (~398 MiB) only when all experts
+    /// fit in VRAM (with reserve headroom). Best-effort: never fails startup if declined.
+    void materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes);
+    /// Hint runtime max verify window rows before load() so bit-plane scratch avoids wide overhead on narrow runs.
+    void set_max_rows(int rows) { max_rows_ = rows; }
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -42,6 +48,8 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     strata::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
+    /// Monotonic generation incremented each time `bitplane_` is allocated or destroyed; lets callers invalidate captured graphs.
+    uint64_t bitplane_gen() const { return bitplane_gen_; }
     /// 50/50 P2P output head split across primary `device()` and `peer_device()` (STRATA_PEER_HEAD_SPLIT=1).
     bool is_split() const { return peer_weights_ != nullptr; }
     int peer_device() const { return peer_device_; }
@@ -67,9 +75,12 @@ private:
 #else  // not STRATA_RTX30_CUDA: the base text
     strata::kernels::BitplaneHeadHandle* bitplane_ = nullptr;
 #endif  // STRATA_RTX30_CUDA
+    mutable uint64_t bitplane_gen_ = 0;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
+    int max_rows_ = 0;
     int type_ = -1;
+    bool deferred_q6_pack_ = false;
     int device_ = -1;
     int peer_device_ = -1;
     int split_rows0_ = 0, split_rows1_ = 0, max_split_t_ = 0;

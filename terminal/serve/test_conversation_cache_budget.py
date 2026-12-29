@@ -43,6 +43,8 @@ class EngineArgsBudget(unittest.TestCase):
         self.assertGreater(int(flag_value(out)), 8192)
 
     def test_the_other_arguments_are_what_they_were(self):
+        # On Metal the default --draft-costs path depends on every argument, including the cache budget.
+        self.cfg["draft_costs"] = False
         with_flag = self.args()
         with mock.patch.dict("os.environ", {"STRATA_NO_AUTO_CONVERSATION_CACHE": "1"}):
             plain = self.args()
@@ -66,10 +68,11 @@ class EngineArgsBudget(unittest.TestCase):
         cfg = {"args": [*self.cfg["args"]], "user_args": ["--conversation-cache-mib", "0"]}
         self.assertEqual(flag_value(self.args(cfg)), "0")
 
-    def test_the_min_tokens_default_is_not_pulled_in_by_it(self):
-        # #6463 adds --conversation-cache-min-tokens when the person's args carry a cache size; the size added here must not
+    def test_the_min_tokens_default_follows_q4_73(self):
+        # Q4-73: --conversation-cache-min-tokens 1024 is applied when the engine supports it (even alongside auto budget).
         out = self.args()
-        self.assertNotIn("--conversation-cache-min-tokens", out)
+        self.assertIn("--conversation-cache-min-tokens", out)
+        self.assertEqual(out[out.index("--conversation-cache-min-tokens") + 1], "1024")
 
     def test_a_line_says_what_was_set_when_announced(self):
         said = []
@@ -86,6 +89,18 @@ class EngineArgsBudget(unittest.TestCase):
                     mock.patch.object(server.hy4_kind, "engine_args", return_value=["--a"]), \
                     mock.patch.object(server.inkling_kind, "engine_args", return_value=["--a"]):
                 self.assertEqual(server.engine_args(cfg, "strata", announce=False), ["--a"])
+
+    def test_relative_model_paths_use_cfg_cwd(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            trunk = root / "rel.gguf"
+            with open(trunk, "wb") as h:
+                h.truncate(2 * (1 << 20))
+            cfg = {"cwd": str(root), "args": ["--native", "rel.gguf", "--max-context", "8192"]}
+            with mock.patch.object(C, "host_ram_mib", return_value=(64 * GIB, 48 * GIB)):
+                with mock.patch.object(C, "model_mib", wraps=C.model_mib) as spy:
+                    self.args(cfg)
+            self.assertEqual(spy.call_args.kwargs.get("cwd"), str(root))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,8 @@ void quantize_act_f8(const float* x, int64_t rows, int64_t cols, void* xa, void*
 /// rows of `group`.  `dm` 16-byte aligned (gfx12 stores float4; checked there - the prompt path's buffers are 256-aligned
 /// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream,
+                    bool want_dm16 = false, bool* dm16_out = nullptr);
 /// gfx11 F16 kernels: the next experts_native calls may write the down rows as FP16 (2,560 halves a row, saturated at +-65504) instead of FP32 when the
 /// down runs on an F16 kernel; dm_f16_used() says which form the last call wrote (false on every other path), for moe_combine16.
 void want_dm_f16(bool on);
@@ -69,6 +70,12 @@ bool p1a_takes_pair(int gu_type, int d_type);
 /// STRATA_PF_F16=2 on gfx11 WMMA targets (gfx1100..gfx1151): 128-token pair FP16 WMMA kernel (native_h11p_kernel).
 bool h11p_wanted();
 bool h11p_takes_pair(int gu_type, int d_type);
+#if defined(STRATA_HIP_GFX1150)
+/// STRATA_PP890_MOE=1 on a gfx1150 (Radeon 890M): the prompt experts of the i-quant pairs run on the PP890 / native_h11p kernels (moe_pp890.cuh); false everywhere else.
+bool pp890_moe_active();
+/// the proof lines of STRATA_PP890_MOE (the kernel pair a layer takes, prefill.cpp's per-layer line) print only with STRATA_PP890_LOG=1 or STRATA_PREFILL_TIMING
+bool pp890_log_on();
+#endif
 /// (CUDA, STRATA_PF_FUSED_TQ=1) a Hadamard-folded down for the next experts_native calls of a trellis pair: the gate/up writes H as FP32
 /// into the first n_ff floats of each row's own down-output row in `dm` (no other buffer), which is rotated there (y = H_128 (signs * h) /
 /// sqrt(128) per 128 features; signs nullptr = identity, else n_ff values on the device) and quantized into `ha` before the down product
@@ -85,6 +92,7 @@ bool native_wide();
 int staged_blob_fallbacks();
 /// experts_native() of a WideBatch, on the NT = 256 kernels or the warp-specialized kernel; only when native_wide().
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream,
+                    bool want_dm16 = false, bool* dm16_out = nullptr);
 
 }  // namespace strata::prefill::fused

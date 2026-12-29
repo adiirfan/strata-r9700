@@ -752,7 +752,7 @@ class OtherComponents(UpdaterCase):
         self.assertEqual(out["exit_code"], 5)
         self.assertEqual([r for r in self.server.requests if r[1].startswith("/app/")], [])
 
-    def test_control_is_staged_run_once_and_pointed_at(self):
+    def control_bundle(self):
         bundle = self.root / "control-bundle"
         (bundle / "strata_control").mkdir(parents=True)
         (bundle / "strata.py").write_text("print('strata 0.1.46 (python stub)')\n")
@@ -761,6 +761,32 @@ class OtherComponents(UpdaterCase):
         (self.release / "control").mkdir()
         pack_control(bundle, self.release / "control", version="0.1.46", platform=self.platform)
         build_feed(self.release, key=self.key, sequence=1, control_dir=self.release / "control")
+
+    def test_a_reviewed_control_is_verified_first_and_then_installed_without_another_download(self):
+        self.control_bundle()
+        identity = updater.check(self.ctx())["control"]["identity"]
+        busy = self.ctx(stage_control=identity, serving=lambda: [{"profile": "active"}])
+        staged = updater.run_update(busy, engine=False)["results"][0]
+        self.assertEqual((staged["status"], staged["version"], staged["identity"]), ("staged", "0.1.46", identity))
+        self.assertFalse(updater.active_control(self.components))
+        with self.assertRaises(updater.UpdateError):
+            updater.run_update(self.ctx(expected_control="0" * 64), engine=False)
+        with self.assertRaises(updater.UpdateError):
+            updater.run_update(self.ctx(stage_control=identity))                   # Control only
+        with self.assertRaises(updater.Busy):
+            updater.run_update(self.ctx(expected_control=identity, serving=busy.serving), engine=False)
+        part = self.components / ".updates" / "partial" / (identity[:16] + ".part")
+        original = part.read_bytes()
+        part.write_bytes(bytes(len(original)))
+        with mock.patch.object(updater, "_download", side_effect=AssertionError("unexpected download")):
+            self.assertEqual(updater.run_update(self.ctx(expected_control=identity), engine=False)["exit_code"], 5)
+            self.assertFalse(updater.active_control(self.components))
+            part.write_bytes(original)
+            self.assertEqual(updater.run_update(self.ctx(expected_control=identity), engine=False)["exit_code"], 0)
+        self.assertEqual(updater.active_control(self.components)["sha256"], identity)
+
+    def test_control_is_staged_run_once_and_pointed_at(self):
+        self.control_bundle()
         out = updater.run_update(self.ctx(), engine=False, control=True)
         self.assertEqual(out["results"][0]["status"], "updated", out)
         active = updater.active_control(self.components)
@@ -911,6 +937,25 @@ class Cli(UpdaterCase):
 
     def common(self):
         return ["--feed", str(self.release), "--components-dir", str(self.components), "--model-config", str(self.config)]
+
+    def test_check_says_a_damaged_copy_is_damaged_and_update_repairs_it(self):      # #10186
+        (folder,) = self.publish(("0.1.46", fx.GOOD_ENGINE))
+        target = self.components / "engine" / folder.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(folder, target)
+        library = next(p for p in target.iterdir() if p.name.startswith(("cudart", "libcudart", "libggml")))
+        body = bytearray(library.read_bytes())
+        body[5] ^= 0xFF
+        library.write_bytes(bytes(body))
+        code, text, _ = self.cli("update", "--check", *self.common())
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"damaged: 0.1.46 ({folder.name}): {library.name} does not match its recorded SHA-256", text)
+        self.assertIn("`strata update` downloads a clean copy from the signed feed", text)
+        code, text, _ = self.cli("update", *self.common())
+        self.assertEqual(code, 0, text)
+        self.assertEqual(ec.resolve(self.components, backend=self.family["backend"], full=True).version, "0.1.46")
+        code, text, _ = self.cli("update", "--check", *self.common())
+        self.assertNotIn("damaged", text)
 
     def test_cached_update_notice_is_dropped_when_versions_change(self):
         self.install_current()

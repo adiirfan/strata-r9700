@@ -9,6 +9,7 @@ import { bundledPython, controlEnvironment, createControl, findControl, runCli, 
 import { checkComponentUpdates, engineFirstRun } from '../server/updates.mjs';
 import { createAppUpdater } from '../server/app-updater.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
+import { packagedGpu } from './helpers/packaged-gpu.mjs';
 
 const isWin = process.platform === 'win32';
 
@@ -176,7 +177,10 @@ test('the Settings update check maps the feed to the existing result shape', asy
   result = await checkComponentUpdates({ control: make(report()), appUpdater, appVersion: '0.1.0' });
   assert.equal(result.strata.status, 'available');
   assert.equal(result.strata.latestVersion, '0.2.0');
-  assert.match(result.strata.message, /new version of Strata is available\. Faster starts/);
+  assert.match(result.strata.message, /new version of Strata is available/);
+  assert.doesNotMatch(result.strata.message, /Faster starts/);
+  assert.equal(result.strata.review.notes, 'Faster starts.');
+  assert.equal(result.strata.review.signed, false);
 });
 
 test('Settings offers one engine update for the installed model engines Control can update', async () => {
@@ -209,6 +213,27 @@ test('Settings offers one engine update for the installed model engines Control 
   const local = await check({ ...generic, installed_locally: 'local', person_chose: true, download_bytes: 0 }, [qwen]);
   assert.match(local.message, /switches to it/);
   assert.doesNotMatch(local.message, /nothing is downloaded/);
+});
+
+test('#10186: a damaged installed engine is said in words and offered as Update engine, which downloads a clean copy', async () => {
+  const check = async engine => (await checkComponentUpdates({ control: { async updateCheck() { return { engine }; } } })).engine;
+  const bad = { folder: '0.1.84-windows-x86_64-hip-rdna3', version: '0.1.84', backend: 'hip', problem: 'amdhip64_7.dll does not match its recorded SHA-256 (expected 6c0aabc7ef78, found 4ed19044a21c)' };
+  // 0.1.83 works, the newest copy is damaged: the update would otherwise have been "already installed, nothing to download"
+  const older = await check({ status: 'available', installed: { version: '0.1.83' }, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(older.status, 'available');
+  assert.equal(older.canInstall, true);
+  assert.equal(older.repair, true);
+  assert.match(older.message, /installed engine 0\.1\.84 is damaged.*Update engine.*clean copy.*signed feed.*505 MB.*models and settings are kept/s);
+  assert.match(older.details, /amdhip64_7\.dll does not match its recorded SHA-256/);
+  // nothing usable is installed
+  const none = await check({ status: 'install', installed: null, offered: { version: '0.1.84' }, download_bytes: 505_000_000, damaged: [bad] });
+  assert.equal(none.repair, true);
+  assert.doesNotMatch(none.message, /needs an engine to run models/);
+  // an intact install reads as before, and a damaged OLD copy beside a current engine is not made a problem
+  const fine = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' } });
+  assert.deepEqual([fine.status, fine.repair], ['current', undefined]);
+  const oldCopy = await check({ status: 'current', installed: { version: '0.1.84' }, offered: { version: '0.1.84' }, damaged: [{ ...bad, version: '0.1.80' }] });
+  assert.deepEqual([oldCopy.status, oldCopy.repair], ['current', undefined]);
 });
 
 test('packaged: Update engine reports the model engine Control updated and any restart it requires', async () => {
@@ -280,7 +305,7 @@ function fixture({ withApp = false, update, appInstall, beforeUpdate } = {}) {
     check: async () => ({ available: true, version: '0.2.0' }),
     install: appInstall ?? (async ({ onProgress }) => { calls.push(['app-install']); onProgress({ downloaded: 50, total: 100 }); return { state: 'done' }; }),
   } : null;
-  const native = createNativeControl({ control, appUpdater, beforeUpdate, directory: data, spawnProcess: (...args) => { if (!args[1]?.some(a => String(a).endsWith('strata_mcp.py'))) spawned.push(args); throw new Error('no process but the installer tool (Control strata_mcp.py, absent in this fixture) may be started by the host in packaged mode'); }, fetcher: async () => Response.json({}), requests: () => [] });
+  const native = createNativeControl({ control, appUpdater, beforeUpdate, directory: data, ...packagedGpu({ unexpected: spawned }), fetcher: async () => Response.json({}), requests: () => [] });
   return { native, calls, spawned, data, control, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 400; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
@@ -388,6 +413,50 @@ test('packaged: an app update that ends the app is recorded as finished by the n
     assert.match(unfinished.error, /update to 0\.2\.[0-9] did not finish.*releases/s, 'the app came back as the old version: the installer did not finish, and the alert says so');
     await same.close();
   } finally { if (before === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before; await f.native.close(); f.cleanup(); }
+});
+
+test('#10194: an app update whose installer could not be started says why, with the Windows error number the shell recorded', async () => {
+  const before = { v: process.env.STRATA_APP_VERSION, f: process.env.STRATA_APP_UPDATE_FAILURE_FILE };
+  process.env.STRATA_APP_VERSION = '0.2.33';
+  const f = fixture({ withApp: true, appInstall: () => new Promise(() => {}) });
+  try {
+    await f.native.refresh(true);
+    const started = f.native.operation('update-strata', {});
+    await new Promise(r => setTimeout(r, 60));
+    const saved = JSON.parse(readFileSync(join(f.data, 'native-jobs.json'), 'utf8')).find(j => j.id === started.id);
+    assert.equal(saved.appUpdateFrom, '0.2.33');
+    // the shell could not start the installer (updater.rs write_failure_record), started Strata again as 0.2.33, and named the file for the new host
+    const record = join(f.data, 'app-update-failure.json');
+    const reason = 'could not start the installer: Windows blocked the installer under an application control policy (Smart App Control, App Control for Business or AppLocker) (Windows error 4551)';
+    writeFileSync(record, JSON.stringify({ from: '0.2.33', to: saved.appUpdateTo ?? '0.2.34', reason, at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const again = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const job = again.state().jobs.find(j => j.id === started.id);
+    assert.equal(job.state, 'error');
+    assert.match(job.error, /Windows would not start the installer, so Strata is still 0\.2\.33/);
+    assert.match(job.error, /Windows error 4551/, 'the number the shell recorded is in the message');
+    assert.match(job.error, /not code-signed.*Smart App Control/s, 'and the policy block says what it is');
+    assert.doesNotMatch(job.error, /started again/, 'no longer the unexplained sentence');
+    assert.equal(existsSync(record), false, 'the record is said once and removed');
+    await again.close();
+    // no record (an installer that started and failed, or an older shell): the sentence points at the log line that holds the reason
+    delete process.env.STRATA_APP_UPDATE_FAILURE_FILE;
+    const plain = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    const none = plain.state().jobs.find(j => j.id === started.id);
+    assert.match(none.error, /old version 0\.2\.33 started again/);
+    assert.match(none.error, /Save logs.*\[shell\] app update:/s);
+    await plain.close();
+    // a record about another update is not used
+    writeFileSync(record, JSON.stringify({ from: '0.2.30', to: '0.2.31', reason: 'old news (Windows error 5)', at: 1 }));
+    process.env.STRATA_APP_UPDATE_FAILURE_FILE = record;
+    const other = createNativeControl({ control: f.control, directory: f.data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({}), requests: () => [] });
+    assert.doesNotMatch(other.state().jobs.find(j => j.id === started.id).error, /old news/);
+    await other.close();
+  } finally {
+    if (before.v === undefined) delete process.env.STRATA_APP_VERSION; else process.env.STRATA_APP_VERSION = before.v;
+    if (before.f === undefined) delete process.env.STRATA_APP_UPDATE_FAILURE_FILE; else process.env.STRATA_APP_UPDATE_FAILURE_FILE = before.f;
+    await f.native.close(); f.cleanup();
+  }
 });
 
 test('packaged: an update job an OLDER host left running is finished when the app program file is newer than the job', async () => {

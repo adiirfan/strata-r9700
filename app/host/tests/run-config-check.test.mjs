@@ -54,6 +54,25 @@ test('a Qwen4 kquants run config with its word table choice (qwen4_ple) and a dr
   }
 });
 
+test('a NemoChonk run config with family, nemochonk_plan, nemochonk_vision_ram_gib, nemochonk_tier, and vision_device shows no warning (#10326)', () => {
+  for (const key of ['family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'vision_device']) {
+    assert.ok(KNOWN_KEYS.has(key), key);
+  }
+  const text = JSON.stringify({
+    family: 'nemochonk',
+    nemochonk_plan: { tier: 'hybrid', tier_mode: 'B' },
+    nemochonk_vision_ram_gib: 1.62,
+    nemochonk_tier: 'hybrid',
+    vision_device: 'gpu',
+    exe: 'component:strata-nemochonk',
+    arch: 'nemochonk',
+    args: ['--model', 'NemoChonk-Nano-95B-A7B-Compact.strata', '--ctx', '131072'],
+    port: 8080,
+  }, null, 2);
+  assert.deepEqual(checkRunConfig(text), { ok: true, issues: [] });
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'e', args: ['--model', 'm.strata'], vision_device: 'auto' })).ok, false);
+});
+
 test('every run config key the Qwen4 Control names (qwen4_family.py: NAME_KEY = "...") is a known key or one of the app\'s own ui_* notes', async () => {
   const family = await readFile(new URL('../../../terminal/strata_control/qwen4_family.py', import.meta.url), 'utf8');
   const keys = [...family.matchAll(/^[A-Z][A-Z0-9_]*_KEY = "([a-z0-9_]+)"/gm)].map(m => m[1]);
@@ -190,10 +209,38 @@ test('inkling_thinking_budget (Inkling-2-Mini default thinking budget, 0.2.21) i
   assert.ok(bad.issues.some(i => i.key === 'inkling_thinking_budget'), 'a negative budget is reported');
 });
 
+test('think_eos_ban (#5839/#9245: opt-in EOS ban inside thinking) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('think_eos_ban'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'think_eos_ban').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], think_eos_ban: 'yes' }));
+  assert.ok(bad.issues.some(i => i.key === 'think_eos_ban'), 'a string is reported');
+});
+
 test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) is a known key and must be true or false', () => {
   assert.ok(KNOWN_KEYS.has('inkling_budget_cap'));
   const ok = checkRunConfig(JSON.stringify({ exe: 'component:strata-inkling', arch: 'inkling2_loop', args: ['--native', 'Inkling-2-Mini-SQ-10.strata'], inkling_budget_cap: false }));
   assert.equal(ok.issues.filter(i => i.key === 'inkling_budget_cap').length, 0, JSON.stringify(ok.issues));
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
+});
+
+test('A24.25 / #11044 / --kv-resident: reasoning_loop_recovery accepts stop/recover/off/bool, engine_quit_wait_s and kv_resident/kv_grow are valid', () => {
+  for (const val of [false, true, 'off', 'stop', 'recover']) {
+    const r = checkRunConfig(JSON.stringify({ exe: 'x', args: [], reasoning_loop_recovery: val }));
+    assert.equal(r.ok, true, `reasoning_loop_recovery=${JSON.stringify(val)}: ${JSON.stringify(r.issues)}`);
+    assert.equal(r.issues.length, 0);
+  }
+  const badLoop = checkRunConfig(JSON.stringify({ exe: 'x', args: [], reasoning_loop_recovery: 'restart' }));
+  assert.equal(badLoop.ok, false);
+  assert.equal(badLoop.issues[0].key, 'reasoning_loop_recovery');
+
+  assert.ok(KNOWN_KEYS.has('engine_quit_wait_s'));
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], engine_quit_wait_s: 60 })).ok, true);
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], engine_quit_wait_s: 0 })).ok, false);
+
+  assert.ok(KNOWN_KEYS.has('kv_resident'));
+  assert.ok(KNOWN_KEYS.has('kv_grow'));
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], kv_resident: 32768, kv_grow: true })).ok, true);
+  assert.equal(checkRunConfig(JSON.stringify({ exe: 'x', args: [], kv_resident: -1 })).ok, false);
 });
