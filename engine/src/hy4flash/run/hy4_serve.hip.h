@@ -197,7 +197,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "preserve_reply") r.preserve_reply = (val != "0");
         else if (key == "ignore_eos") r.ignore_eos = (val != "0");
         else if (key == "image") r.images.push_back(pct_decode(val));  // HY4-VISION
-        else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;  // tuning keys of the Strata engine: not ours
+        else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe" || key == "prediction") continue;  // tuning / optional OpenAI keys: not used here
         else {
             err = "unsupported key " + key;
             return false;

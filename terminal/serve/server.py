@@ -7717,6 +7717,8 @@ class Service:
             self._last_warmed_len = len(prompt)
             return "warmed"
         except Exception:  # noqa: BLE001 - warmup never crashes the server
+            self._last_warmup_gen = cur_gen
+            self._last_warmed_len = len(prompt)
             return "error"
         finally:
             if self._warmup_cancel is cancel:
@@ -9299,7 +9301,8 @@ class Service:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     draft_downgraded = False
-                    if hasattr(self, "record_warmup_prompt"):
+                    has_req_images = bool(emb) or bool((sampling or {}).get("strata_hy4_images") or (sampling or {}).get("strata_inkling_images"))
+                    if hasattr(self, "record_warmup_prompt") and not has_req_images:
                         self.record_warmup_prompt(ids)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
@@ -13328,7 +13331,16 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
-    # 1. Direct Python Section 0 read from `.strata`
+    # 1. Direct Python Section 0 read from `.strata` (or GGUF metadata extraction for Hy4.1-Flash GGUFs)
+    if is_hy4 and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            import strata_tokenizer as ST
+            ST.extract_dir(model_path, tpath)
+            if (tpath / "vocab.json").is_file():
+                print(f"[strata] extracted missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
             tok_mod.convert_manifest(tok_mod.read_manifest(model_path), tpath)
