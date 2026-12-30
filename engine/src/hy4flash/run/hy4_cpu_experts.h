@@ -62,7 +62,8 @@ public:
     // GGUF-native initializer: reads resident expert bodies (gate + up + down) from Shard 1 into the 4 KiB-aligned arena.
     // locs[layer*512 + expert_id] describes the 3 tensor offsets and GGUF format codes (IQ2_XXS, IQ3_XXS, Q3_K, Q4_K, Q6_K, Q8_0, BF16, F16).
     bool init_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
-                   const std::vector<std::vector<bool>>* cpu_resident, std::string& err);
+                   const std::vector<std::vector<bool>>* cpu_resident, std::string& err,
+                   const std::vector<int>* pin_defer_rank = nullptr, int pin_defer_top = 0);
 
     // ---- cold experts: kept in the .strata file, read on demand -----------------------------------------------------------------
     // Call after init(); replaces the current cold set. cold[layer][expert id] (41 x 512); a cold expert must not be resident.

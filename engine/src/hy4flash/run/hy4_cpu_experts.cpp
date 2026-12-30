@@ -1716,7 +1716,8 @@ struct CpuExperts::Impl {
 
     bool load(const std::string& path, int n_threads, const std::vector<std::vector<bool>>* mask, std::string& err);
     bool load_gguf(const std::string& path, int n_threads, const std::vector<GgufExpertLoc>& locs,
-                   const std::vector<std::vector<bool>>* mask, std::string& err);
+                   const std::vector<std::vector<bool>>* mask, std::string& err,
+                   const std::vector<int>* pin_defer_rank = nullptr, int pin_defer_top = 0);
 
     // ------------------------------------------------------------------------------------------------ pool
     void start_threads(int n);
@@ -2000,7 +2001,8 @@ static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int 
 }
 
 bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
-                                 const std::vector<std::vector<bool>>* mask, std::string& err) {
+                                 const std::vector<std::vector<bool>>* mask, std::string& err,
+                                 const std::vector<int>* pin_defer_rank, int pin_defer_top) {
     const double t0 = now_s();
     if (locs.empty() || (locs.size() % E) != 0) {
         err = "invalid GGUF expert location table";
@@ -2013,22 +2015,32 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
     recs.assign(locs.size(), Rec());
     std::vector<uint64_t> slot(locs.size(), ~0ull);
     size_t cursor = 0;
-    for (size_t idx = 0; idx < locs.size(); ++idx) {
-        const int layer = (int)(idx / E);
-        const int e = (int)(idx % E);
-        bool res = true;
-        if (mask) res = layer < (int)mask->size() && e < (int)(*mask)[layer].size() && (*mask)[layer][e];
-        if (!res) continue;
-        const GgufExpertLoc& loc = locs[idx];
-        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
-        const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
-        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
-            err = "unsupported GGUF expert quant code";
-            return false;
+    // When pin_defer_top > 0 (adaptive vcache active), lay out non-vcache experts (rank >= pin_defer_top)
+    // FIRST in layer-major order and hot vcache-resident experts (rank < pin_defer_top) SECOND so Linux KFD
+    // hipHostRegister (~42 GB ttm budget) pins 100% of prefill-streamed & decode-missed experts across ALL 41 layers!
+    const bool use_defer = (pin_defer_rank != nullptr && pin_defer_rank->size() == locs.size() && pin_defer_top > 0 && pin_defer_top < E);
+    for (int pass = 0; pass < (use_defer ? 2 : 1); ++pass) {
+        for (size_t idx = 0; idx < locs.size(); ++idx) {
+            const int layer = (int)(idx / E);
+            const int e = (int)(idx % E);
+            bool res = true;
+            if (mask) res = layer < (int)mask->size() && e < (int)(*mask)[layer].size() && (*mask)[layer][e];
+            if (!res) continue;
+            if (use_defer) {
+                const bool is_hot = ((*pin_defer_rank)[idx] < pin_defer_top);
+                if ((pass == 0 && is_hot) || (pass == 1 && !is_hot)) continue;
+            }
+            const GgufExpertLoc& loc = locs[idx];
+            const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
+            const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
+            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+                err = "unsupported GGUF expert quant code";
+                return false;
+            }
+            slot[idx] = cursor;
+            cursor += (body_b + 4095u) & ~(size_t)4095u;
+            ++n_resident;
         }
-        slot[idx] = cursor;
-        cursor += (body_b + 4095u) & ~(size_t)4095u;
-        ++n_resident;
     }
     if (cursor == 0) cursor = 4096;
     if (!alloc_arena(cursor, err)) return false;
@@ -3560,9 +3572,10 @@ bool CpuExperts::init(const std::string& path, int n_threads, const std::vector<
     return p_->load(path, n_threads, mask, err);
 }
 bool CpuExperts::init_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
-                           const std::vector<std::vector<bool>>* mask, std::string& err) {
+                           const std::vector<std::vector<bool>>* mask, std::string& err,
+                           const std::vector<int>* pin_defer_rank, int pin_defer_top) {
     if (n_threads <= 0) n_threads = default_threads();
-    return p_->load_gguf(gguf_path, n_threads, locs, mask, err);
+    return p_->load_gguf(gguf_path, n_threads, locs, mask, err, pin_defer_rank, pin_defer_top);
 }
 bool CpuExperts::resident(int layer, int e) const {
     return layer >= 0 && layer < p_->nlayers && e >= 0 && e < E && p_->recs[(size_t)layer * E + e].body != nullptr;

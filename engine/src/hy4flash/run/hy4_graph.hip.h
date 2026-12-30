@@ -2939,7 +2939,11 @@ public:
             HCK(hipEventCreateWithFlags(&ev_hyb, hipEventDisableTiming));
             int nth = getenv("HY4_CPU_THREADS") ? atoi(getenv("HY4_CPU_THREADS")) : CpuExperts::default_threads();
             if (g.is_gguf) {
-                if (!cpu.init_gguf(g.path, nth, g.gguf_expert_locs, &g.cpu_mask, err)) return false;
+                int tot_vc_init = g.vcache_nslots;
+                for (const auto& pr : g.peers) tot_vc_init += pr.vcache_nslots;
+                const int pin_defer_top = (tot_vc_init > 0 && g.expert_rank.size() == 41 * 512) ? (tot_vc_init / 41) : 0;
+                if (!cpu.init_gguf(g.path, nth, g.gguf_expert_locs, &g.cpu_mask, err,
+                                   pin_defer_top > 0 ? &g.expert_rank : nullptr, pin_defer_top)) return false;
                 // Sync any experts demoted from RAM to NVMe by Linux VmSwap container-cap guard!
                 size_t demoted = 0;
                 for (int l = 0; l < 41; ++l) {
