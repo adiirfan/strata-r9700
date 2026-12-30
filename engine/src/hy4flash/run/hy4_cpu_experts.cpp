@@ -259,6 +259,81 @@ static void swiglu_64_avx2(const float* g, const float* u, const float* sq, floa
         _mm256_storeu_ps(h + d, _mm256_div_ps(_mm256_mul_ps(sc, uc), sqv));
     }
 }
+
+static void swiglu_64_avx2_nosq(const float* g, const float* u, float* h) {
+    const __m256 v_lo = _mm256_set1_ps(-87.0f);
+    const __m256 v_hi = _mm256_set1_ps(88.0f);
+    const __m256 v_log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_magic = _mm256_set1_ps(12582912.0f);
+    const __m256 v_ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 v_ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 c0 = _mm256_set1_ps(1.9875691500E-4f);
+    const __m256 c1 = _mm256_set1_ps(1.3981999507E-3f);
+    const __m256 c2 = _mm256_set1_ps(8.3334519073E-3f);
+    const __m256 c3 = _mm256_set1_ps(4.1665795894E-2f);
+    const __m256 c4 = _mm256_set1_ps(1.6666665459E-1f);
+    const __m256 c5 = _mm256_set1_ps(5.0000001201E-1f);
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_lim = _mm256_set1_ps(SWIGLU_LIMIT);
+    const __m256 v_nlim = _mm256_set1_ps(-SWIGLU_LIMIT);
+    const __m256i v_127 = _mm256_set1_epi32(127);
+    for (int d = 0; d < RB; d += 8) {
+        const __m256 gc = _mm256_min_ps(_mm256_loadu_ps(g + d), v_lim);
+        const __m256 uc = _mm256_max_ps(v_nlim, _mm256_min_ps(_mm256_loadu_ps(u + d), v_lim));
+        __m256 x = _mm256_sub_ps(_mm256_setzero_ps(), gc);
+        x = _mm256_min_ps(_mm256_max_ps(x, v_lo), v_hi);
+        const __m256 t = _mm256_mul_ps(x, v_log2e);
+        const __m256 n = _mm256_sub_ps(_mm256_add_ps(t, v_magic), v_magic);
+        __m256 r = _mm256_fnmadd_ps(n, v_ln2_hi, x);
+        r = _mm256_fnmadd_ps(n, v_ln2_lo, r);
+        __m256 p = _mm256_fmadd_ps(c0, r, c1);
+        p = _mm256_fmadd_ps(p, r, c2);
+        p = _mm256_fmadd_ps(p, r, c3);
+        p = _mm256_fmadd_ps(p, r, c4);
+        p = _mm256_fmadd_ps(p, r, c5);
+        p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, v_one));
+        const __m256i ni = _mm256_add_epi32(_mm256_cvttps_epi32(n), v_127);
+        const __m256 s = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
+        const __m256 ex = _mm256_mul_ps(p, s);
+        const __m256 si = _mm256_div_ps(gc, _mm256_add_ps(v_one, ex));
+        _mm256_storeu_ps(h + d, _mm256_mul_ps(si, uc));
+    }
+}
+
+static void quantize_q8k_block_avx2(const float* x, Q8KBlk* dst) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    for (int i = 0; i < 256; i += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + i)));
+    }
+    __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+    const float amax = _mm_cvtss_f32(m128);
+    if (amax == 0.0f) {
+        dst->d = 0.0f;
+        std::memset(dst->qs, 0, 256);
+        std::memset(dst->bsums, 0, sizeof(dst->bsums));
+        return;
+    }
+    const float iscale = 127.0f / amax;
+    dst->d = amax / 127.0f;
+    const __m256 vsc = _mm256_set1_ps(iscale);
+    const __m256i vmin = _mm256_set1_epi32(-127);
+    const __m256i vmaxi = _mm256_set1_epi32(127);
+    for (int g = 0; g < 16; ++g) {
+        const __m256i q0 = _mm256_min_epi32(vmaxi, _mm256_max_epi32(vmin, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + g * 16), vsc))));
+        const __m256i q1 = _mm256_min_epi32(vmaxi, _mm256_max_epi32(vmin, _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + g * 16 + 8), vsc))));
+        const __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+        const __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+        _mm_storeu_si128((__m128i*)(dst->qs + g * 16), _mm_packs_epi16(p0, p1));
+        __m128i s16 = _mm_add_epi16(p0, p1);
+        s16 = _mm_add_epi16(s16, _mm_srli_si128(s16, 8));
+        s16 = _mm_add_epi16(s16, _mm_srli_si128(s16, 4));
+        s16 = _mm_add_epi16(s16, _mm_srli_si128(s16, 2));
+        dst->bsums[g] = (int16_t)_mm_extract_epi16(s16, 0);
+    }
+}
 HY4_POP_TARGET
 #endif
 
@@ -1886,6 +1961,29 @@ bool CpuExperts::Impl::load(const std::string& path, int n_threads, const std::v
     return true;
 }
 
+static inline void finalize_gguf_row_q8k_fast(int kern, GgufActRow* dst) {
+#if HY4_KERNELS
+    if (kern == 1 || kern == 2 || kern == 4) {
+        for (int s = 0; s < 6; ++s) quantize_q8k_block_avx2(dst->f32 + s * 256, &dst->blk[s]);
+        return;
+    }
+#endif
+    (void)kern;
+    gcpu::finalize_gguf_row_q8k(dst);
+}
+
+static inline void quantize_gguf_row_slice_fast(int kern, const float* x, GgufActRow* dst, int blk_idx) {
+    std::memcpy(dst->f32 + blk_idx * 256, x, 256 * sizeof(float));
+#if HY4_KERNELS
+    if (kern == 1 || kern == 2 || kern == 4) {
+        quantize_q8k_block_avx2(x, &dst->blk[blk_idx]);
+        return;
+    }
+#endif
+    (void)kern;
+    gcpu::quantize_q8k_block(x, &dst->blk[blk_idx]);
+}
+
 static inline void gguf_gemm_dispatch(int kern, int code, const uint8_t* W, int nrows, const GgufActRow* const* X, int m, float* out) {
 #if HY4_KERNELS
     if (kern == 2) {
@@ -2529,6 +2627,11 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
                 float h[RB];
                 const float* g = S.tg.p + i * RB;
                 const float* u = S.tu.p + i * RB;
+#if HY4_KERNELS
+                if (fast && (kern == 1 || kern == 2 || kern == 4)) {
+                    swiglu_64_avx2_nosq(g, u, h);
+                } else
+#endif
                 for (int d = 0; d < RB; ++d) {
                     const float gc = std::min(g[d], SWIGLU_LIMIT);
                     const float uc = std::max(-SWIGLU_LIMIT, std::min(u[d], SWIGLU_LIMIT));
@@ -2722,7 +2825,7 @@ void CpuExperts::Impl::flow_phase(int tid, const Job& J, int t0, int Tc) {
             const int prev = gdone[a].v.fetch_add(1, std::memory_order_acq_rel);
             if (gguf_mode && prev == NUNIT - 1) {
                 const int p0 = act_o[a], m = act_n[a];
-                for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+                for (int i = 0; i < m; ++i) finalize_gguf_row_q8k_fast(kern, h2G.p + (size_t)(p0 + i));
                 gdone[a].v.store(NUNIT + 1, std::memory_order_release);
             }
         } else {
@@ -2869,8 +2972,8 @@ void CpuExperts::Impl::run_job(int tid) {
             if (!tok_used[t]) continue;
             if (gguf_mode) {
                 const float* zs = J.z + (size_t)(t0 + t) * D + part * 512;
-                gcpu::quantize_gguf_row_slice(zs, tokG.p + t, part * 2 + 0);
-                gcpu::quantize_gguf_row_slice(zs + 256, tokG.p + t, part * 2 + 1);
+                quantize_gguf_row_slice_fast(kern, zs, tokG.p + t, part * 2 + 0);
+                quantize_gguf_row_slice_fast(kern, zs + 256, tokG.p + t, part * 2 + 1);
                 continue;
             }
 #if HY4_ANY_FAST
@@ -2910,7 +3013,7 @@ void CpuExperts::Impl::run_job(int tid) {
                 if (gguf_mode) {
                     for (int a = cur_a0 + tid; a < cur_a1; a += nth) {
                         const int p0 = act_o[a], m = act_n[a];
-                        for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+                        for (int i = 0; i < m; ++i) finalize_gguf_row_q8k_fast(kern, h2G.p + (size_t)(p0 + i));
                     }
                 }
                 // Ensure each cold expert's down projection finished landing (overlapped with gu_unit above via proj_ready[3]!)
@@ -2958,7 +3061,7 @@ void CpuExperts::Impl::run_job(int tid) {
         if (gguf_mode) {
             for (int a = tid; a < nact; a += nth) {
                 const int p0 = act_o[a], m = act_n[a];
-                for (int i = 0; i < m; ++i) gcpu::finalize_gguf_row_q8k(h2G.p + (size_t)(p0 + i));
+                for (int i = 0; i < m; ++i) finalize_gguf_row_q8k_fast(kern, h2G.p + (size_t)(p0 + i));
             }
             bar.wait(sense);
         }

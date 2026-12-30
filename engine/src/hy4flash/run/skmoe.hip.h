@@ -1534,7 +1534,7 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
 // z_out == nullptr leaves the weighted slot contributions in the workspace for reduction elsewhere.
 inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
                         float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0,
-                        void* q8_scratch = nullptr, size_t q8_scratch_bytes = 0) {
+                        void* q8_scratch = nullptr, size_t q8_scratch_bytes = 0, int uniform_gu_fmt = 0, int uniform_dn_fmt = 0) {
     if (skd::moe_gguf_mode()) {
         const int P = M * MOE_TOPK;
         const skd::MoeWs w = skd::moe_ws_split(ws, P);
@@ -1554,7 +1554,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             if (M >= 2) tstats.split_dec_hits.fetch_add(2, std::memory_order_relaxed);
 #if !HY4_CUDA
             if (skd::moe_gguf_sdot4_ok() && M <= hipv2::sdot4::MAX_VERIFY_W && skd::hipv2_sdot4_moe_enabled() &&
-                hipv2::sdot4::moe_verify_sdot4_dedup_raw(s, sec4_base, experts, z, z_f32, topk_idx, topk_w, z_out, z_out_h, M, ws, accum)) {
+                hipv2::sdot4::moe_verify_sdot4_dedup_raw(s, sec4_base, experts, z, z_f32, topk_idx, topk_w, z_out, z_out_h, M, ws, accum, uniform_gu_fmt, uniform_dn_fmt)) {
                 return;
             }
 #endif
@@ -1643,8 +1643,8 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
                 // HIP v2 + Wave 4B: 100%-wave 2-barrier BM=64 for wl64, register-prefetched BM=128 for wl128,
                 // and BM=64xBN=64xBK=32 v_dot4_i32_i8 (sdot4) on RDNA2 (zero WMMA!).
                 const bool ok_v2 = (tokens_per_item == 64 && !wl_ty)
-                    ? hipv2::wmma128::moe_pf_wmma64_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wcnt_p, gy, w.h2, w.y)
-                    : hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y);
+                    ? hipv2::wmma128::moe_pf_wmma64_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wcnt_p, gy, w.h2, w.y, uniform_gu_fmt, uniform_dn_fmt)
+                    : hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y, uniform_gu_fmt, uniform_dn_fmt);
                 if (ok_v2) {
                     tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
@@ -1673,7 +1673,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             };
 #if !HY4_CUDA
             if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
-                hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl16, w.wcnt + 0, g16, w.h2, w.y)) {
+                hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl16, w.wcnt + 0, g16, w.h2, w.y, uniform_gu_fmt, uniform_dn_fmt)) {
                 tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
                 tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
                 tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
@@ -1682,7 +1682,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             }
             if (g32 > 0) {
                 if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
-                    hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, w.wcnt + 1, g32, w.h2, w.y)) {
+                    hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, w.wcnt + 1, g32, w.h2, w.y, uniform_gu_fmt, uniform_dn_fmt)) {
                     tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);

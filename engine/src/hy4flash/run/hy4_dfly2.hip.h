@@ -1100,10 +1100,24 @@ struct DFly2 {
                 dfly_lin(p + "attn_output.weight", o_h, F1, B);
                 hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, dfly_wf(p + "post_attention_norm.weight"), H, c.rms_eps);
                 hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, dfly_wf(p + "ffn_norm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-                dfly_lin(p + "ffn_gate.weight", hn, F1, B);
-                dfly_lin(p + "ffn_up.weight", hn, F2, B);
-                const size_t n9 = (size_t)B * 9216;
-                hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
+                bool fused_ffn = false;
+#if !HY4_CUDA
+                {
+                    const TInfo& tg = dfly_ti(p + "ffn_gate.weight");
+                    const TInfo& tu = dfly_ti(p + "ffn_up.weight");
+                    if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                        fused_ffn = gq::linear_q8_gu_swiglu_gguf(st, dfly_tw(p + "ffn_gate.weight"),
+                                                                 dfly_tw(p + "ffn_up.weight"),
+                                                                 (int)tg.rows(), (int)tg.cols(), hn, mlp_h, B);
+                    }
+                }
+#endif
+                if (!fused_ffn) {
+                    dfly_lin(p + "ffn_gate.weight", hn, F1, B);
+                    dfly_lin(p + "ffn_up.weight", hn, F2, B);
+                    const size_t n9 = (size_t)B * 9216;
+                    hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
+                }
                 dfly_lin(p + "ffn_down.weight", mlp_h, F3, B);
                 hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
             } else {
@@ -1198,9 +1212,23 @@ struct DFly2 {
             hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID),
                                dfly_wf("dfly_logit_correction_hnorm.weight"), (const float*)Ec,
                                dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
-            dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
-            dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
-            hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
+            bool fused_lc = false;
+#if !HY4_CUDA
+            {
+                const TInfo& tg = dfly_ti("dfly_logit_correction_gate.weight");
+                const TInfo& tu = dfly_ti("dfly_logit_correction_up.weight");
+                if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                    fused_lc = gq::linear_q8_gu_swiglu_gguf(st, dfly_tw("dfly_logit_correction_gate.weight"),
+                                                            dfly_tw("dfly_logit_correction_up.weight"),
+                                                            (int)tg.rows(), (int)tg.cols(), hcin, act, 1);
+                }
+            }
+#endif
+            if (!fused_lc) {
+                dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
+                dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
+                hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
+            }
             dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
             const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
             hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID), (const float*)d_lc,
@@ -1263,9 +1291,21 @@ struct DFly2 {
         hipLaunchKernelGGL(k_dfly_cat2_dev, dim3(1), dim3(256), 0, st, (const float*)Hf, slot_dev, sample_from_anchor ? 1 : 0, done_dev,
                            dfly_wf("dfly_logit_correction_hnorm.weight"), (const float*)Ec,
                            dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
-        dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
-        dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
-        hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
+        bool fused_lc_dev = false;
+        {
+            const TInfo& tg = dfly_ti("dfly_logit_correction_gate.weight");
+            const TInfo& tu = dfly_ti("dfly_logit_correction_up.weight");
+            if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                fused_lc_dev = gq::linear_q8_gu_swiglu_gguf(st, dfly_tw("dfly_logit_correction_gate.weight"),
+                                                            dfly_tw("dfly_logit_correction_up.weight"),
+                                                            (int)tg.rows(), (int)tg.cols(), hcin, act, 1);
+            }
+        }
+        if (!fused_lc_dev) {
+            dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
+            dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
+            hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
+        }
         dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
         hipLaunchKernelGGL(k_dfly21_conf_lc_dev, dim3(1), dim3(256), 0, st, (const float*)Hf, slot_dev, sample_from_anchor ? 1 : 0, done_dev,
                            (const float*)d_lc, dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"),

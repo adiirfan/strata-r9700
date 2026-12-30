@@ -551,6 +551,8 @@ public:
         bool calibrated = false;
     };
     DecCal dec_cal[2];  // [0]: T == 1, [1]: T >= 2 (bandwidth-calibrated from measured H2D+GEMM vs CPU pool rate)
+    int moe_layer_uni_gu[41] = {};  // uniform GGUF format code for gate==up across all 512 experts of MoE layer ml (0 = mixed)
+    int moe_layer_uni_dn[41] = {};  // uniform GGUF format code for down across all 512 experts of MoE layer ml (0 = mixed)
     hipEvent_t ev_cal_a = nullptr, ev_cal_b = nullptr, ev_cal_c = nullptr, ev_cal_d = nullptr;
     bool cal_ev_inflight = false;
     int cal_ev_bucket = 0;
@@ -2628,9 +2630,28 @@ public:
             }
             skd::moe_gguf_sdot4_ok() = all_q ? 1 : 0;
             hipv2::wmma128::moe_gguf_has_xxs() = any_xxs_exp ? 1 : 0;
+            for (int ml = 0; ml < 41; ++ml) {
+                int ug = -1, ud = -1;
+                for (int e = 0; e < 512; ++e) {
+                    const size_t gi = (size_t)ml * 512 + (size_t)e;
+                    if (gi >= g.experts.size()) { ug = 0; ud = 0; break; }
+                    const auto& er = g.experts[gi];
+                    const int gc = (int)er.gu_code;
+                    const int uc = er.up_code ? (int)er.up_code : gc;
+                    const int dc = (int)er.dn_code;
+                    if (gc != uc) ug = 0;
+                    else if (ug < 0) ug = gc;
+                    else if (ug != gc) ug = 0;
+                    if (ud < 0) ud = dc;
+                    else if (ud != dc) ud = 0;
+                }
+                moe_layer_uni_gu[ml] = (ug > 0) ? ug : 0;
+                moe_layer_uni_dn[ml] = (ud > 0) ? ud : 0;
+            }
         } else {
             skd::moe_gguf_sdot4_ok() = 0;
             hipv2::wmma128::moe_gguf_has_xxs() = 0;
+            for (int ml = 0; ml < 41; ++ml) { moe_layer_uni_gu[ml] = 0; moe_layer_uni_dn[ml] = 0; }
         }
         if (g.is_gguf && gq::hip_device_arch(g.primary_gpu) == gq::HipArch::Rdna4) {
             skd::moe_dec_max_m() = 8;
@@ -4074,7 +4095,7 @@ public:
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
             HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
             if (rec_cal) HCK(hipEventRecord(ev_cal_c, st));
-            moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, zout_f, T, mws, nullptr, nullptr, nullptr, /*accum=*/1);
+            moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, zout_f, T, mws, nullptr, nullptr, nullptr, /*accum=*/1, nullptr, 0, moe_layer_uni_gu[ml], moe_layer_uni_dn[ml]);
             if (rec_cal) {
                 HCK(hipEventRecord(ev_cal_d, st));
                 cal_ev_inflight = true;
@@ -4271,7 +4292,7 @@ public:
                         tbl[eo.first].pad = 0;
                     }
                     HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
-                    { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+                    { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half), moe_layer_uni_gu[ml], moe_layer_uni_dn[ml]); }
                     HCK(hipEventRecord(ev_pf_done[b], st));
                     ev_pf_done_set[b] = true;
                     if (!pf_bounce && pf_nbuf == 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
@@ -4301,7 +4322,7 @@ public:
                     } else if (pf_ndma > 0) {
                         pf_prefetch_async(pf_layer_first_dma[ml] + pf_nbuf - 1);
                     }
-                    { PS _q(this, "moe_experts(pf)"); moe_experts(st, g.d_sec4, G.table, z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+                    { PS _q(this, "moe_experts(pf)"); moe_experts(st, g.d_sec4, G.table, z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half), moe_layer_uni_gu[ml], moe_layer_uni_dn[ml]); }
                     if (k >= 0 && d2d_vc_ok && !G.exp_offs.empty() && !G.has_disk) {
                         if (!idx_counted && need_idx_host && !need_cpu_pass) {
                             HCK(hipEventSynchronize(ev_hyb));
@@ -4419,7 +4440,7 @@ public:
         HCK(hipEventRecord(ev_hyb, st));
         { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
         peers_launch(il, T);
-        { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, d_experts + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws); }
+        { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, d_experts + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws, nullptr, nullptr, nullptr, 0, nullptr, 0, moe_layer_uni_gu[ml], moe_layer_uni_dn[ml]); }
 #if !HY4_CUDA
         const bool use_gguf_sh = g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && ml < (int)lm_gguf_sh.size() && lm_gguf_sh[ml].n_jobs > 0;
 #else
@@ -4427,25 +4448,40 @@ public:
 #endif
         const bool use_sh = use_gguf_sh || (lm_ok_m(T) && ml < (int)lm_sh.size() && lm_sh[ml].d_jobs);
         float* F3s = use_sh ? F3_dec : F3m;
-        if (use_sh) {
+        bool fused_sh_sw = false;
 #if !HY4_CUDA
-            if (use_gguf_sh) { PS _q(this, "lin shared_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[ml], d_xq_cur, 1); }
-            else
-#endif
-            { PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[ml], cur_h, T); }
-        } else {
-#if !HY4_CUDA
-            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
-                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
-                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3s, T);
-            } else
-#endif
-            {
-                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);  // [T][1536]
-                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3s, T);
+        if (!use_sh && g.is_gguf && T >= 1 && T <= 8) {
+            const TInfo& tg = ti(pm + ".shared_experts.gate_proj.weight");
+            const TInfo& tu = ti(pm + ".shared_experts.up_proj.weight");
+            if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                PS _q(this, "lin shared_gu_swiglu");
+                fused_sh_sw = gq::linear_q8_gu_swiglu_gguf(st, tw(pm + ".shared_experts.gate_proj.weight"),
+                                                           tw(pm + ".shared_experts.up_proj.weight"),
+                                                           (int)tg.rows(), (int)tg.cols(), cur_h, H1, T);
             }
         }
-        { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3s, H1, nz); }
+#endif
+        if (!fused_sh_sw) {
+            if (use_sh) {
+#if !HY4_CUDA
+                if (use_gguf_sh) { PS _q(this, "lin shared_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[ml], d_xq_cur, 1); }
+                else
+#endif
+                { PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[ml], cur_h, T); }
+            } else {
+#if !HY4_CUDA
+                if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                    lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                    lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3s, T);
+                } else
+#endif
+                {
+                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);  // [T][1536]
+                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3s, T);
+                }
+            }
+            { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3s, H1, nz); }
+        }
         lin(pm + ".shared_experts.down_proj.weight", H1, F3s, T);  // [T][3072]
         double t0 = now_s();
         HCK(hipEventSynchronize(ev_hyb));
@@ -4539,7 +4575,7 @@ public:
                 ? std::min(std::min(skd::moe_dec_max_m(), gq::arch_tuning(gq::hip_device_arch(g.primary_gpu)).moe_dec_max_m), HY4_MOE_DEC_MAXM)
                 : std::min(skd::moe_dec_max_m(), HY4_MOE_DEC_MAXM);
             const bool nof = T <= std::min(8, moe_dec_lim) && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
-            if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr); }
+            if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr, 0, nullptr, 0, moe_layer_uni_gu[il - 1], moe_layer_uni_dn[il - 1]); }
             else {
             { PS _q(this, "f2h"); launch_f2h(z_f, z_h, nz); }
             peers_launch(il, T);
@@ -4547,7 +4583,7 @@ public:
 #ifdef STRATA_HY4_DISTRIBUTED
             if (remote_experts) reduced = nullptr;
 #endif
-            { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, route_now ? slot_rec : nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+            { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, route_now ? slot_rec : nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half), moe_layer_uni_gu[il - 1], moe_layer_uni_dn[il - 1]); }
             peers_gather(il, T);
             { PS _q(this, "f2h"); launch_f2h(zout_f, z_h, nz); }
             }
@@ -5032,27 +5068,41 @@ public:
         const std::string pm = L(il) + ".mlp";
         void* mws = T <= 8 ? moe_ws_dec : moe_ws;
         if (peer_runs.empty()) hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
-        moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, zout_f, T, mws);
+        moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, zout_f, T, mws, nullptr, nullptr, nullptr, 0, nullptr, 0, moe_layer_uni_gu[il - 1], moe_layer_uni_dn[il - 1]);
+        bool fused_sh_sw = false;
 #if !HY4_CUDA
-        if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
-            hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
-        } else
-#endif
-        if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
-            linear_h_multi(st, lm_sh[il - 1], cur_h, T);
-        } else {
-#if !HY4_CUDA
-            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
-                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
-                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
-            } else
-#endif
-            {
-                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+        if (g.is_gguf && T >= 1 && T <= 8) {
+            const TInfo& tg = ti(pm + ".shared_experts.gate_proj.weight");
+            const TInfo& tu = ti(pm + ".shared_experts.up_proj.weight");
+            if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                fused_sh_sw = gq::linear_q8_gu_swiglu_gguf(st, tw(pm + ".shared_experts.gate_proj.weight"),
+                                                           tw(pm + ".shared_experts.up_proj.weight"),
+                                                           (int)tg.rows(), (int)tg.cols(), cur_h, H1, T);
             }
         }
-        hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
+#endif
+        if (!fused_sh_sw) {
+#if !HY4_CUDA
+            if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
+                hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
+            } else
+#endif
+            if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
+                linear_h_multi(st, lm_sh[il - 1], cur_h, T);
+            } else {
+#if !HY4_CUDA
+                if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                    lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                    lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
+                } else
+#endif
+                {
+                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
+                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+                }
+            }
+            hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
+        }
         lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
     }
     void cg_emit_layer_tail_mgpu(int il, int T) {
@@ -5108,27 +5158,41 @@ public:
 #ifdef STRATA_HY4_DISTRIBUTED
         if (remote_experts) reduced = nullptr;
 #endif
-        moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws);
+        moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, nullptr, 0, nullptr, 0, moe_layer_uni_gu[il - 1], moe_layer_uni_dn[il - 1]);
+        bool fused_sh_sw = false;
 #if !HY4_CUDA
-        if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
-            hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
-        } else
-#endif
-        if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
-            linear_h_multi(st, lm_sh[il - 1], cur_h, T);
-        } else {
-#if !HY4_CUDA
-            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
-                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
-                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
-            } else
-#endif
-            {
-                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+        if (g.is_gguf && T >= 1 && T <= 8) {
+            const TInfo& tg = ti(pm + ".shared_experts.gate_proj.weight");
+            const TInfo& tu = ti(pm + ".shared_experts.up_proj.weight");
+            if (tg.fmt == FMT_G_Q8_0 && tu.fmt == FMT_G_Q8_0 && tg.rows() == tu.rows() && tg.cols() == tu.cols()) {
+                fused_sh_sw = gq::linear_q8_gu_swiglu_gguf(st, tw(pm + ".shared_experts.gate_proj.weight"),
+                                                           tw(pm + ".shared_experts.up_proj.weight"),
+                                                           (int)tg.rows(), (int)tg.cols(), cur_h, H1, T);
             }
         }
-        hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
+#endif
+        if (!fused_sh_sw) {
+#if !HY4_CUDA
+            if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
+                hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
+            } else
+#endif
+            if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
+                linear_h_multi(st, lm_sh[il - 1], cur_h, T);
+            } else {
+#if !HY4_CUDA
+                if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                    lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                    lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
+                } else
+#endif
+                {
+                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
+                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+                }
+            }
+            hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
+        }
         lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
     }
     void cg_launch(hipGraphExec_t ex, hipStream_t s) {
@@ -5760,7 +5824,8 @@ public:
                                   sc_idx + (size_t)off * 16,
                                   sc_w   + (size_t)off * 16,
                                   d_zcpu, Tm, moe_ws, nullptr, nullptr, nullptr, 0,
-                                  (!dump && Tm >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+                                  (!dump && Tm >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half),
+                                  moe_layer_uni_gu[ml], moe_layer_uni_dn[ml]); }
                     hipLaunchKernelGGL(k_add_f32_to_f64, dim3((nz + 255) / 256), dim3(256), 0, st,
                                        sc_zout_d + (size_t)off * 1536, (const float*)d_zcpu, nz);
                 }
