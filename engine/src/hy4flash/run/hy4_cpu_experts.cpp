@@ -2050,6 +2050,18 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         std::fclose(fp);
         return kb * 1024ull;
     };
+    auto read_mem_available_bytes = []() -> uint64_t {
+        FILE* fp = std::fopen("/proc/meminfo", "r");
+        if (!fp) return UINT64_MAX;
+        char ln[128];
+        uint64_t kb = 0;
+        bool found = false;
+        while (std::fgets(ln, sizeof ln, fp)) {
+            if (std::sscanf(ln, "MemAvailable: %llu kB", (unsigned long long*)&kb) == 1) { found = true; break; }
+        }
+        std::fclose(fp);
+        return found ? (kb * 1024ull) : UINT64_MAX;
+    };
     const uint64_t swap0 = read_self_vmswap_bytes();
     const bool swap_guard = (!std::getenv("HY4_RAM_BUDGET_GB") && !std::getenv("STRATA_HY4_RAM_GB"));
 #endif
@@ -2066,32 +2078,82 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         rt.emplace_back([&, ti]() {
             if ((size_t)ti < rpins.size()) pin_current_thread(rpins[ti]);
             hy4::AlignedFile f;
-            if (!f.open(gguf_path, false)) { fail.store(true); return; }
-            f.set_drop_cache(true);  // Linux: prevent 54-68 GB GGUF read from filling page cache and pushing CpuExperts arena to swap
+            // Open O_DIRECT on Linux so reading 61+ GB of GGUF experts never pollutes Linux page cache
+            // or triggers kswapd swapping our 61 GB anonymous CPU arena to NVMe swap!
+            bool use_direct = false;
+#ifndef _WIN32
+            if (f.open(gguf_path, true)) {
+                use_direct = true;
+            } else
+#endif
+            if (!f.open(gguf_path, false)) {
+                fail.store(true);
+                return;
+            }
+            if (!use_direct) f.set_drop_cache(true);
+            constexpr size_t kDirBufBytes = 4ull << 20;
+            uint8_t* dir_buf = nullptr;
+#ifndef _WIN32
+            if (use_direct) {
+                void* p = nullptr;
+                if (posix_memalign(&p, 4096, kDirBufBytes) == 0 && p) dir_buf = (uint8_t*)p;
+                else {
+                    f.close();
+                    use_direct = false;
+                    if (!f.open(gguf_path, false)) { fail.store(true); return; }
+                    f.set_drop_cache(true);
+                }
+            }
+#endif
+            auto read_span = [&](uint64_t off, uint8_t* dst, size_t len) -> bool {
+                if (len == 0) return true;
+                if (!use_direct) return f.read_at(off, dst, len) == len;
+                size_t done = 0;
+                while (done < len) {
+                    const uint64_t cur_off = off + done;
+                    const uint64_t al_off = cur_off & ~4095ull;
+                    const size_t head = (size_t)(cur_off - al_off);
+                    const size_t max_payload = kDirBufBytes - head;
+                    const size_t take = std::min(len - done, max_payload);
+                    const size_t rd_len = (head + take + 4095ull) & ~4095ull;
+                    const size_t got = f.read_at(al_off, dir_buf, rd_len);
+                    if (got < head + take) return false;
+                    std::memcpy(dst + done, dir_buf + head, take);
+                    done += take;
+                }
+                return true;
+            };
+            size_t local_reads = 0;
             for (;;) {
                 const size_t k = next.fetch_add(1);
-                if (k >= load_list.size() || fail.load() || swap_capped.load(std::memory_order_relaxed)) return;
+                if (k >= load_list.size() || fail.load() || swap_capped.load(std::memory_order_relaxed)) break;
 #ifndef _WIN32
-                // Detect hidden container/systemd-nspawn host cgroup caps the instant Linux begins swapping our arena!
+                // Detect hidden container/systemd-nspawn host cgroup caps when Linux begins swapping our arena under
+                // real memory pressure (avoid false positives while MemAvailable >= 4 GiB!).
                 if (swap_guard && ti == 0 && (k & 127u) == 127u) {
                     const uint64_t sw = read_self_vmswap_bytes();
                     if (sw > swap0 + (128ull << 20)) {
-                        swap_capped.store(true, std::memory_order_relaxed);
-                        return;
+                        const uint64_t avail_b = read_mem_available_bytes();
+                        if (avail_b < (4ull << 30)) {
+                            swap_capped.store(true, std::memory_order_relaxed);
+                            break;
+                        }
                     }
                 }
 #endif
                 const size_t idx = load_list[k];
                 const GgufExpertLoc& loc = locs[idx];
                 uint8_t* dst = arena + slot[idx];
-                if (f.read_at(loc.gate_off, dst, loc.gate_bytes) != loc.gate_bytes ||
-                    f.read_at(loc.up_off, dst + loc.gate_bytes, loc.up_bytes) != loc.up_bytes ||
-                    f.read_at(loc.down_off, dst + loc.gate_bytes + loc.up_bytes, loc.down_bytes) != loc.down_bytes) {
+                if (!read_span(loc.gate_off, dst, loc.gate_bytes) ||
+                    !read_span(loc.up_off, dst + loc.gate_bytes, loc.up_bytes) ||
+                    !read_span(loc.down_off, dst + loc.gate_bytes + loc.up_bytes, loc.down_bytes)) {
                     fail.store(true);
-                    return;
+                    break;
                 }
                 loaded[k] = 1;
+                if (!use_direct && ((++local_reads) & 63u) == 0u) f.drop_all_cache();
             }
+            if (dir_buf) std::free(dir_buf);
         });
     }
     for (auto& t : rt) t.join();

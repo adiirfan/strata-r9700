@@ -1447,6 +1447,124 @@ inline VerifyDedupWs verify_dedup_ws_from_raw(void* raw) {
     return w;
 }
 
+// Direct zero-grouper M=1 MoE kernels for uniform-format GGUF layers on RDNA4:
+// Eliminates k_group_verify_hy4 launch AND reads zq once per superblock for gate+up!
+template <int FMT>
+__global__ void __launch_bounds__(256) k_moe_gu_sdot4_m1_fmt(
+    const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex,
+    const int32_t* __restrict__ topk_idx, const Hy4Q81* __restrict__ zq,
+    Hy4Q81* __restrict__ hq) {
+    const int slot = (int)blockIdx.y;
+    const int e = topk_idx[slot];
+    if (e < 0 || e >= MOE_E) return;
+    const ExpertDev ed = ex[e];
+    if (ed.pad != 0) return;
+
+    constexpr bool HAS_MIN = (FMT == FMT_G_Q2_K || FMT == FMT_G_Q4_K || FMT == FMT_G_Q5_K);
+    constexpr int NB = MOE_D / 32;  // 48
+    constexpr size_t RB = (FMT == FMT_G_Q3_K) ? (6u * 110u) :
+                          (FMT == FMT_G_Q2_K) ? (6u * 84u)  :
+                          (FMT == FMT_G_IQ4_XS) ? (6u * 136u) : (6u * 144u);
+
+    __shared__ float s_h[32];
+    const int tid = (int)threadIdx.x;
+    const int sw = tid >> 5, lane = tid & 31;
+    const uint8_t* wg = sec4 + ed.body_off;
+    const uint8_t* wu = wg + (size_t)MOE_D * RB;
+    const int blk_out = (int)blockIdx.x;
+    const int r_base = blk_out * 32 + sw * 4;
+    const int ib = lane >> 2, l = lane & 3;
+
+#pragma unroll 1
+    for (int f = 0; f < 4; ++f) {
+        const uint8_t* rpg = wg + (size_t)(r_base + f) * RB;
+        const uint8_t* rpu = wu + (size_t)(r_base + f) * RB;
+        float ag = 0.f, au = 0.f;
+        for (int sb = 0; sb < 6; ++sb) {
+            const Hy4Q81* xp = zq + sb * 8 + ib;
+            const Sdot4W8 wgv = load_sdot4_w8<FMT>(rpg, sb, lane);
+            ag += apply_sdot4_w8<HAS_MIN>(wgv, xp, l);
+            const Sdot4W8 wuv = load_sdot4_w8<FMT>(rpu, sb, lane);
+            au += apply_sdot4_w8<HAS_MIN>(wuv, xp, l);
+        }
+        const float g = v2_wsum32(ag);
+        const float u = v2_wsum32(au);
+        if (lane == 0) s_h[sw * 4 + f] = wmma128::swiglu_hy4(g, u);
+    }
+    __syncthreads();
+
+    if (sw == 0) {
+        const float hv = s_h[lane];
+        const float amax = v2_wmax32(fabsf(hv));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = amax > 0.f ? (127.0f / amax) : 0.f;
+        const int qv = max(-127, min(127, __float2int_rn(hv * inv)));
+        const int qsum = v2_wsum32_i(qv);
+        Hy4Q81* dst = hq + (size_t)slot * NB + blk_out;
+        dst->qs[lane] = (int8_t)qv;
+        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)qsum);
+    }
+}
+
+template <int FMT>
+__global__ void __launch_bounds__(256) k_moe_dn_sdot4_m1_fmt(
+    const uint8_t* __restrict__ sec4, const ExpertDev* __restrict__ ex,
+    const int32_t* __restrict__ topk_idx, const float* __restrict__ topk_w,
+    const Hy4Q81* __restrict__ hq, float* __restrict__ y) {
+    const int slot = (int)blockIdx.y;
+    const int e = topk_idx[slot];
+    if (e < 0 || e >= MOE_E) return;
+    const ExpertDev ed = ex[e];
+    if (ed.pad != 0) return;
+
+    constexpr bool HAS_MIN = (FMT == FMT_G_Q2_K || FMT == FMT_G_Q4_K || FMT == FMT_G_Q5_K);
+    constexpr int NB = MOE_D / 32;
+    constexpr size_t RB = (FMT == FMT_G_Q3_K) ? (6u * 110u) :
+                          (FMT == FMT_G_Q2_K) ? (6u * 84u)  :
+                          (FMT == FMT_G_IQ4_XS) ? (6u * 136u) : (6u * 144u);
+
+    const int sw = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* dn = sec4 + ed.body_off + ed.dn_off;
+    const int r0 = ((int)blockIdx.x * 8 + sw) * 2;
+    const int ib = lane >> 2, l = lane & 3;
+    const Hy4Q81* hqp = hq + (size_t)slot * NB;
+    const float wt = topk_w[slot];
+
+#pragma unroll 1
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r = r0 + rr;
+        const uint8_t* rp = dn + (size_t)r * RB;
+        float acc = 0.f;
+        for (int sb = 0; sb < 6; ++sb) {
+            const Sdot4W8 w = load_sdot4_w8<FMT>(rp, sb, lane);
+            acc += apply_sdot4_w8<HAS_MIN>(w, hqp + sb * 8 + ib, l);
+        }
+        const float v = v2_wsum32(acc);
+        if (lane == 0) y[(size_t)slot * MOE_D + r] = v * wt;
+    }
+}
+
+inline bool launch_moe_m1_direct_fmt(
+    hipStream_t s, int gu_fmt, int dn_fmt,
+    const uint8_t* sec4, const ExpertDev* experts,
+    const int32_t* topk_idx, const float* topk_w,
+    const Hy4Q81* zq, Hy4Q81* hq, float* y) {
+    auto ok = [](int f) { return f == FMT_G_Q3_K || f == FMT_G_Q2_K || f == FMT_G_IQ4_XS || f == FMT_G_Q4_K; };
+    if (!ok(gu_fmt) || !ok(dn_fmt)) return false;
+    const dim3 g_gu(MOE_D / 32, MOE_TOPK);
+    const dim3 g_dn(MOE_D / 16, MOE_TOPK);
+    if (gu_fmt == FMT_G_Q3_K)        hipLaunchKernelGGL((k_moe_gu_sdot4_m1_fmt<FMT_G_Q3_K>),   g_gu, dim3(256), 0, s, sec4, experts, topk_idx, zq, hq);
+    else if (gu_fmt == FMT_G_Q2_K)   hipLaunchKernelGGL((k_moe_gu_sdot4_m1_fmt<FMT_G_Q2_K>),   g_gu, dim3(256), 0, s, sec4, experts, topk_idx, zq, hq);
+    else if (gu_fmt == FMT_G_IQ4_XS) hipLaunchKernelGGL((k_moe_gu_sdot4_m1_fmt<FMT_G_IQ4_XS>), g_gu, dim3(256), 0, s, sec4, experts, topk_idx, zq, hq);
+    else                             hipLaunchKernelGGL((k_moe_gu_sdot4_m1_fmt<FMT_G_Q4_K>),   g_gu, dim3(256), 0, s, sec4, experts, topk_idx, zq, hq);
+
+    if (dn_fmt == FMT_G_Q3_K)        hipLaunchKernelGGL((k_moe_dn_sdot4_m1_fmt<FMT_G_Q3_K>),   g_dn, dim3(256), 0, s, sec4, experts, topk_idx, topk_w, hq, y);
+    else if (dn_fmt == FMT_G_Q2_K)   hipLaunchKernelGGL((k_moe_dn_sdot4_m1_fmt<FMT_G_Q2_K>),   g_dn, dim3(256), 0, s, sec4, experts, topk_idx, topk_w, hq, y);
+    else if (dn_fmt == FMT_G_IQ4_XS) hipLaunchKernelGGL((k_moe_dn_sdot4_m1_fmt<FMT_G_IQ4_XS>), g_dn, dim3(256), 0, s, sec4, experts, topk_idx, topk_w, hq, y);
+    else                             hipLaunchKernelGGL((k_moe_dn_sdot4_m1_fmt<FMT_G_Q4_K>),   g_dn, dim3(256), 0, s, sec4, experts, topk_idx, topk_w, hq, y);
+    return true;
+}
+
 template <bool SOLO, int MT>
 inline void launch_moe_gu_sdot4_dedup_sel(
     hipStream_t s, int fmt, int gy,
@@ -1503,6 +1621,15 @@ inline bool moe_verify_sdot4_dedup_raw(
 
     if (z_f32) quantize_q8_1_f32(s, z_f32, ws.zq, MOE_D, M);
     else       quantize_q8_1(s, z, ws.zq, MOE_D, M);
+
+    if (M == 1 && gq::hip_device_arch() == gq::HipArch::Rdna4 &&
+        launch_moe_m1_direct_fmt(s, uniform_gu_fmt, uniform_dn_fmt, sec4_base, experts, topk_idx, topk_w, ws.zq, ws.hq, ws.y)) {
+        st.sdot4_moe_dedup_solo.fetch_add(2, std::memory_order_relaxed);
+        if (z_out) {
+            hipLaunchKernelGGL(skd::k_moe_reduce, dim3(1), dim3(256), 0, s, ws.y, z_out, z_out_h, experts, topk_idx, accum);
+        }
+        return true;
+    }
 
     hipLaunchKernelGGL(k_group_verify_hy4, dim3(1), dim3(128), 0, s,
                        experts, topk_idx, P,

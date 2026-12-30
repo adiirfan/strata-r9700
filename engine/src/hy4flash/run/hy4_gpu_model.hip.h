@@ -139,6 +139,15 @@ struct ExpertRef {  // per (moe_layer, expert id); offsets relative to the arena
     uint8_t up_code = 0;  // 0 = same as gu_code (legacy .strata / uniform GGUF); else GGUF up quant code
 };
 
+struct VcacheSlab {
+    uint8_t* ptr = nullptr;
+    size_t slot_bytes = 0;   // capacity per slot in this slab (4 KiB aligned)
+    size_t slab_bytes = 0;   // total device bytes allocated for this slab
+    int first_slot = 0;      // starting flat slot index in [0, vcache_nslots)
+    int nslots = 0;          // number of slots in this slab
+    int cls = 0;             // size-class index in [0, vcache_nclasses)
+};
+
 struct PeerGpu {
     int dev = 0;
     bool can_p2p = false;
@@ -153,6 +162,7 @@ struct PeerGpu {
     uint8_t* vcache_slot_ptr(int s) const {
         return vcache_slabs[(size_t)(s / vcache_slots_per_slab)] + (size_t)(s % vcache_slots_per_slab) * vcache_slot_bytes;
     }
+    size_t vcache_slot_cap(int) const { return vcache_slot_bytes; }
     uint64_t vcache_slot_off(int s) const {
         return (uint64_t)(uintptr_t)vcache_slot_ptr(s) - (uint64_t)(uintptr_t)d_sec4;
     }
@@ -207,13 +217,79 @@ struct GpuModel {
     // host-mapped embed_tokens (discrete cards < 48 GB): frees 0.38 GB of d_trunk VRAM
     uint8_t* h_embed = nullptr;
     uint8_t* d_embed_mapped = nullptr;
-    // adaptive VRAM expert cache pool allocated as independent ~384 MiB slabs so kv_grow_to() can reclaim slabs to keep 32K-128K KV 100% in VRAM!
-    std::vector<uint8_t*> vcache_slabs;
+    // adaptive VRAM expert cache pool allocated as independent size-class slabs (~64-192 MiB) so
+    // mixed-quant layers pack tightly with zero slot-stride waste AND kv_grow_to()/Vision can reclaim tail slabs cleanly!
+    static constexpr int VCACHE_MAX_CLASSES = 4;
+    std::vector<VcacheSlab> vcache_slabs;
+    std::vector<VcacheSlab> vcache_slab_plan;  // planned slab geometry for vcache_reclaim_vram()
+    std::vector<uint8_t*> vcache_slot_ptrs;    // [vcache_nslots] O(1) device ptr per slot
+    std::vector<size_t> vcache_slot_caps;      // [vcache_nslots] O(1) max body_bytes per slot
+    std::vector<uint8_t> vcache_slot_cls;      // [vcache_nslots] O(1) size class in [0, vcache_nclasses)
+    int vcache_nclasses = 1;
+    size_t vcache_class_bytes[VCACHE_MAX_CLASSES] = {0, 0, 0, 0};  // sorted ascending
     int vcache_slots_per_slab = 0;
-    size_t vcache_slot_bytes = 0;
+    size_t vcache_slot_bytes = 0;              // max slot capacity across all classes (for vprom staging)
     int vcache_nslots = 0;
+    void vcache_clear_pool() {
+        vcache_slabs.clear();
+        vcache_slab_plan.clear();
+        vcache_slot_ptrs.clear();
+        vcache_slot_caps.clear();
+        vcache_slot_cls.clear();
+        vcache_nclasses = 1;
+        for (int c = 0; c < VCACHE_MAX_CLASSES; ++c) vcache_class_bytes[c] = 0;
+        vcache_slots_per_slab = 0;
+        vcache_slot_bytes = 0;
+        vcache_nslots = 0;
+    }
+    void vcache_push_slab(uint8_t* ptr, size_t slot_b, int take, int cls, bool record_plan) {
+        VcacheSlab sl{};
+        sl.ptr = ptr;
+        sl.slot_bytes = slot_b;
+        sl.slab_bytes = (size_t)take * slot_b;
+        sl.first_slot = vcache_nslots;
+        sl.nslots = take;
+        sl.cls = cls;
+        vcache_slabs.push_back(sl);
+        if (record_plan) vcache_slab_plan.push_back(sl);
+        vcache_slot_ptrs.reserve((size_t)(vcache_nslots + take));
+        vcache_slot_caps.reserve((size_t)(vcache_nslots + take));
+        vcache_slot_cls.reserve((size_t)(vcache_nslots + take));
+        for (int i = 0; i < take; ++i) {
+            vcache_slot_ptrs.push_back(ptr + (size_t)i * slot_b);
+            vcache_slot_caps.push_back(slot_b);
+            vcache_slot_cls.push_back((uint8_t)cls);
+        }
+        vcache_nslots += take;
+    }
+    VcacheSlab vcache_pop_slab() {
+        VcacheSlab sl = vcache_slabs.back();
+        vcache_slabs.pop_back();
+        vcache_nslots = sl.first_slot;
+        vcache_slot_ptrs.resize((size_t)vcache_nslots);
+        vcache_slot_caps.resize((size_t)vcache_nslots);
+        vcache_slot_cls.resize((size_t)vcache_nslots);
+        return sl;
+    }
     uint8_t* vcache_slot_ptr(int s) const {
-        return vcache_slabs[(size_t)(s / vcache_slots_per_slab)] + (size_t)(s % vcache_slots_per_slab) * vcache_slot_bytes;
+        return vcache_slot_ptrs[(size_t)s];
+    }
+    size_t vcache_slot_cap(int s) const {
+        return vcache_slot_caps[(size_t)s];
+    }
+    int vcache_slot_class_of(int s) const {
+        return (size_t)s < vcache_slot_cls.size() ? (int)vcache_slot_cls[(size_t)s] : 0;
+    }
+    int vcache_class_for_bytes(size_t b) const {
+        for (int c = 0; c < vcache_nclasses; ++c) {
+            if (b <= vcache_class_bytes[c]) return c;
+        }
+        return vcache_nclasses > 0 ? (vcache_nclasses - 1) : 0;
+    }
+    size_t vcache_total_bytes() const {
+        size_t tot = 0;
+        for (const auto& sl : vcache_slabs) tot += sl.slab_bytes;
+        return tot;
     }
     uint64_t vcache_slot_off(int s) const {
         return (uint64_t)(uintptr_t)vcache_slot_ptr(s) - (uint64_t)(uintptr_t)d_sec4;
@@ -612,7 +688,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double kv_init_gb = (double)((init_slots + 8 + 15) / 16 * 16) * per_pos / GB;
     const double wkv = 0.03;  // single-layer reusable FP16 wk/wv prefill scratch (28 MiB)
     const double cublas_gb = HY4_CUDA ? 0.12 : 0.0;  // reusable side-stream FP16 dequant + cuBLAS workspace/handles
-    const double dfly_gb = has_draft ? (is_gguf_file(model_path) ? 1.15 : 0.28) : 0.0;  // DFly2.1 external GGUF weights (0.86 GiB) + runtime KV/logit/graph buffers
+    const double dfly_gb = has_draft ? (is_gguf_file(model_path) ? 1.45 : 0.28) : 0.0;  // DFly2.1 external GGUF weights (0.86 GiB) + runtime KV/logit/prob-tree/HIP-graph buffers
     auto est_work_gb = [&](int c) {
         // Aliased work_arena (max(2*c*16384*4, moe_ws_bytes(c))) + qa_h/H1/x/z/etc (~0.195 MB/tok) + SWA rings (30*(512+c)*kv_row_b) + misc 0.22 GB
         // #6744: the score buffer (chunk x (max_ctx / 4 + 8) floats) is part of the arena and grows with the context
@@ -620,12 +696,16 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         return arena + c * 0.195e6 / GB + 0.22 + 30.0 * (512.0 + c) * kv_row_b / GB;
     };
     if (chunk <= 0) {
-        // L1: with zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0), 4096 chunks on 16+ GB cards and 8192 on 32+ GB cards
-        // amortize PCIe/stream overhead (especially on x4/x8 links), while est_work_gb steps down cleanly at 256K-1M ctx (#6744).
+        // L1: with zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0), 4096 chunks on 16+ GB cards and 8192 on 44+ GB cards
+        // amortize PCIe/stream overhead; on 24-40 GB hybrid MoE cards (sec4_gb > eff_tot), chunk 4096 saves ~1.55 GB of
+        // workspace VRAM (+530 hot VRAM experts!) while keeping 16K prefill fast (~1.6K-2.2K tok/s) and 46-50 tok/s decode.
+        const bool hybrid_vram_starved = (sec4_gb > eff_tot * 0.90) && (tot < 44.0) && !multi_gpu;
         int c = (multi_gpu && max_ctx >= 98304 && tot < 40.0) ? 2048
+              : (hybrid_vram_starved && tot >= 24.0 ? 4096
+              : (hybrid_vram_starved && tot >= 15.0 ? 2048
               : (tot >= 44.0 ? ((max_ctx >= 8192) ? 8192 : 4096)
               : (tot >= 28.0 ? ((max_ctx >= 8192 && max_ctx <= 65536) ? 8192 : 4096)
-              : (tot >= 15.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512)))));
+              : (tot >= 15.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512)))))));
         if (multi_gpu && min_card_gb < 14.0 && c > 4096) c = 4096;
         if (multi_gpu && min_card_gb < 10.0 && c > 2048) c = 2048;
         const double work_cap = (tot >= 15.0) ? 0.22 : (tot >= 7.0 ? 0.16 : 0.14);
@@ -695,9 +775,9 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         } else {
             hy4_setenv("HY4_KV_GROW_DELTA_GB", "0", 1);
         }
-        // Compact double-buffered d_scratch[0..1]: 2x96 MiB on 8 GB, 2x160 MiB on 10-12 GB, 2x256 MiB on 16 GB, 2x384 MiB on 24-48 GB!
+        // Compact double-buffered d_scratch[0..1]: 2x96 MiB on 8 GB, 2x160 MiB on 10-12 GB, 2x256 MiB on 16-36 GB, 2x384 MiB on 44-48 GB!
         const double pf_res = (mask != 0 || tot >= 64.0) ? 0.0
-                            : (tot >= 21.5 ? 0.82 : (tot >= 14.5 ? 0.56 : (tot >= 10.0 ? 0.34 : 0.22)));
+                            : (tot >= 44.0 ? 0.82 : (tot >= 14.5 ? 0.56 : (tot >= 10.0 ? 0.34 : 0.22)));
         const double vis_res = (multi_gpu && has_vision) ? 1.15 : 0.0;
         const int eff_peers = std::max(n_peers, multi_gpu ? 1 : 0);
         const double peer_graph_res = multi_gpu ? ((double)eff_peers * ((double)chunk * 1536.0 * 4.0 / GB + 0.05) + 0.30) : 0.0;
@@ -1366,8 +1446,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
         HCK(se);
     }
-    g.vcache_slabs.clear();
+    g.vcache_clear_pool();
     g.vcache_slot_bytes = vcache_slot_sz;
+    g.vcache_nclasses = 1;
+    g.vcache_class_bytes[0] = vcache_slot_sz;
     {
         size_t vf_s = 0, vt_s = 0;
         gpu_mem_avail(vf_s, vt_s);
@@ -1390,12 +1472,11 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
         uint8_t* slab = nullptr;
         if (hipMalloc((void**)&slab, slab_b) != hipSuccess) { (void)hipGetLastError(); break; }
-        g.vcache_slabs.push_back(slab);
+        g.vcache_push_slab(slab, vcache_slot_sz, take, 0, true);
         actual_dyn += take;
     }
     dyn_slots = actual_dyn;
-    dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
-    g.vcache_nslots = dyn_slots;
+    dyn_bytes = g.vcache_total_bytes();
     const uint64_t total_vram_arena = vb + dyn_bytes;
     g.peers.clear();
     g.peers.resize(g.peer_devs.size());
@@ -1440,9 +1521,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             (void)hipGetLastError();
             fprintf(stderr, "[load] pinned host arena %.2f GB failed (WDDM/commit limit); retrying with CPU-expert mode\n", hb / 1e9);
             if (g.d_sec4) { (void)hipFree(g.d_sec4); g.d_sec4 = nullptr; }
-            for (auto* sl : g.vcache_slabs) if (sl) (void)hipFree(sl);
-            g.vcache_slabs.clear();
-            g.vcache_nslots = 0;
+            for (auto& sl : g.vcache_slabs) if (sl.ptr) (void)hipFree(sl.ptr);
+            g.vcache_clear_pool();
             for (auto& pr : g.peers) if (pr.d_sec4) { (void)hipSetDevice(pr.dev); (void)hipFree(pr.d_sec4); pr.d_sec4 = nullptr; }
             g.peers.clear();
             HCK(hipSetDevice(g.primary_gpu));
@@ -1840,24 +1920,113 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         }
 #endif
     }
-    g.vcache_slabs.clear();
+    g.vcache_clear_pool();
     g.vcache_slot_bytes = vcache_slot_sz;
+    // Build size-class vcache pools for mixed-quant GGUF models (e.g. Q3_K_S mixes Q2_K 2.33 MB, Q3_K 3.05 MB,
+    // IQ4_XS 3.76 MB): packing each class in its own tightly-sized slabs eliminates ~20-38% wasted slot padding
+    // and adds +1,500..+2,000 free VRAM experts on 32 GB GPUs with zero kernel changes!
+    size_t vc_cls_bytes[GpuModel::VCACHE_MAX_CLASSES] = {vcache_slot_sz, 0, 0, 0};
+    int vc_cls_target[GpuModel::VCACHE_MAX_CLASSES] = {dyn_slots, 0, 0, 0};
+    int vc_ncls = 1;
+    const size_t vc_vram_bud = (tot_vcap[0] > vb_gpu[0]) ? (size_t)(tot_vcap[0] - vb_gpu[0]) : 0u;
+    if (cpu_mode && dyn_frac > 0.01 && vc_vram_bud >= 2 * vcache_slot_sz && vcache_slot_sz > 0 &&
+        !(getenv("HY4_VCACHE_UNIFORM") && atoi(getenv("HY4_VCACHE_UNIFORM")) != 0)) {
+        std::vector<std::pair<size_t, uint64_t>> hist;  // (aligned_bytes, count)
+        for (size_t i = 0; i < N; ++i) {
+            if (tier[i] == 0 || tier[i] == 4 || tier[i] == 5) continue;
+            const size_t sz = (size_t)al(ebytes(i));
+            bool found = false;
+            for (auto& kv : hist) {
+                if (kv.first == sz) { ++kv.second; found = true; break; }
+            }
+            if (!found) hist.push_back({sz, 1});
+        }
+        std::sort(hist.begin(), hist.end());
+        if (hist.size() >= 2 && hist.back().first > hist.front().first + (128ull << 10)) {
+            // Merge adjacent buckets until <= VCACHE_MAX_CLASSES, minimizing wasted padding bytes
+            while ((int)hist.size() > GpuModel::VCACHE_MAX_CLASSES) {
+                size_t best_k = 0;
+                uint64_t best_cost = UINT64_MAX;
+                for (size_t k = 0; k + 1 < hist.size(); ++k) {
+                    const uint64_t cost = (uint64_t)(hist[k + 1].first - hist[k].first) * hist[k].second;
+                    if (cost < best_cost) { best_cost = cost; best_k = k; }
+                }
+                hist[best_k + 1].second += hist[best_k].second;
+                hist.erase(hist.begin() + (ptrdiff_t)best_k);
+            }
+            uint64_t total_t2_b = 0;
+            for (const auto& kv : hist) total_t2_b += (uint64_t)kv.first * kv.second;
+            if (total_t2_b > 0) {
+                vc_ncls = (int)hist.size();
+                size_t rem_bud = vc_vram_bud;
+                for (int c = 0; c < vc_ncls; ++c) {
+                    vc_cls_bytes[c] = hist[(size_t)c].first;
+                    const double share = (double)((uint64_t)hist[(size_t)c].first * hist[(size_t)c].second) / (double)total_t2_b;
+                    const size_t cb = (c + 1 == vc_ncls) ? rem_bud : std::min(rem_bud, (size_t)(share * (double)vc_vram_bud));
+                    vc_cls_target[c] = (int)(cb / vc_cls_bytes[c]);
+                    rem_bud = (rem_bud >= (size_t)vc_cls_target[c] * vc_cls_bytes[c]) ? (rem_bud - (size_t)vc_cls_target[c] * vc_cls_bytes[c]) : 0u;
+                }
+                // Spend any leftover remainder on largest class first, then smaller classes
+                for (int c = vc_ncls - 1; c >= 0; --c) {
+                    const int extra = (int)(rem_bud / vc_cls_bytes[c]);
+                    if (extra > 0) {
+                        vc_cls_target[c] += extra;
+                        rem_bud -= (size_t)extra * vc_cls_bytes[c];
+                    }
+                }
+            }
+        }
+    }
+    g.vcache_nclasses = vc_ncls;
+    for (int c = 0; c < vc_ncls; ++c) g.vcache_class_bytes[c] = vc_cls_bytes[c];
+    size_t slab_target_b = 192ull << 20;
     {
         size_t vf_s = 0, vt_s = 0;
         gpu_mem_avail(vf_s, vt_s);
-        const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
-        g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
+        slab_target_b = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20)
+                      : (vc_ncls > 1 ? (192ull << 20) : (384ull << 20));
+        g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_target_b / vcache_slot_sz)) : 1;
+    }
+    int vc_cls_alloc[GpuModel::VCACHE_MAX_CLASSES] = {0, 0, 0, 0};
+    int vc_cls_sps[GpuModel::VCACHE_MAX_CLASSES] = {1, 1, 1, 1};
+    for (int c = 0; c < vc_ncls; ++c) {
+        vc_cls_sps[c] = vc_cls_bytes[c] > 0 ? std::max(1, (int)(slab_target_b / vc_cls_bytes[c])) : 1;
     }
     int actual_dyn = 0;
     const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
     bool vcache_hit_oom = false;
-    while (actual_dyn < dyn_slots) {
-        const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
-        const size_t slab_b = (size_t)take * vcache_slot_sz;
+    for (;;) {
+        // Interleave slabs across size classes proportionally so tail reclamation keeps every class balanced!
+        int pick_c = -1;
+        double best_rem_ratio = -1.0;
+        for (int c = 0; c < vc_ncls; ++c) {
+            if (vc_cls_target[c] <= 0 || vc_cls_alloc[c] >= vc_cls_target[c]) continue;
+            const double rem_ratio = (double)(vc_cls_target[c] - vc_cls_alloc[c]) / (double)vc_cls_target[c];
+            if (rem_ratio > best_rem_ratio) { best_rem_ratio = rem_ratio; pick_c = c; }
+        }
+        if (pick_c < 0) break;
+        const int take = std::min(vc_cls_sps[pick_c], vc_cls_target[pick_c] - vc_cls_alloc[pick_c]);
+        const size_t slab_b = (size_t)take * vc_cls_bytes[pick_c];
         if (keep_res_bytes > 0) {
             size_t cur_fr = 0, cur_tot = 0;
             gpu_mem_avail(cur_fr, cur_tot);
-            if (cur_fr <= slab_b + keep_res_bytes) break;
+            if (cur_fr <= slab_b + keep_res_bytes) {
+                // Try a smaller tail chunk in this class if room exists, else stop
+                const size_t avail_b = (cur_fr > keep_res_bytes) ? (cur_fr - keep_res_bytes) : 0u;
+                const int fit = (int)(avail_b / vc_cls_bytes[pick_c]);
+                if (fit <= 0) break;
+                const int take2 = std::min(take, fit);
+                uint8_t* slab = nullptr;
+                if (hipMalloc((void**)&slab, (size_t)take2 * vc_cls_bytes[pick_c]) != hipSuccess) {
+                    (void)hipGetLastError();
+                    vcache_hit_oom = true;
+                    break;
+                }
+                g.vcache_push_slab(slab, vc_cls_bytes[pick_c], take2, pick_c, true);
+                vc_cls_alloc[pick_c] += take2;
+                actual_dyn += take2;
+                break;
+            }
         }
         uint8_t* slab = nullptr;
         if (hipMalloc((void**)&slab, slab_b) != hipSuccess) {
@@ -1865,8 +2034,18 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             vcache_hit_oom = true;
             break;
         }
-        g.vcache_slabs.push_back(slab);
+        g.vcache_push_slab(slab, vc_cls_bytes[pick_c], take, pick_c, true);
+        vc_cls_alloc[pick_c] += take;
         actual_dyn += take;
+    }
+    if (vc_ncls > 1 && actual_dyn > 0) {
+        const int uniform_equiv = vcache_slot_sz > 0 ? (int)(g.vcache_total_bytes() / vcache_slot_sz) : actual_dyn;
+        fprintf(stderr, "[load] GGUF size-class vcache (%d classes, %.2f GB): %d slots (+%d vs uniform %d) [",
+                vc_ncls, g.vcache_total_bytes() / 1e9, actual_dyn, actual_dyn - uniform_equiv, uniform_equiv);
+        for (int c = 0; c < vc_ncls; ++c) {
+            fprintf(stderr, "%s%.2fMB:%d", c ? ", " : "", vc_cls_bytes[c] / 1e6, vc_cls_alloc[c]);
+        }
+        fprintf(stderr, "]\n");
     }
 #ifdef _WIN32
     // On Windows WDDM (especially UMA APUs with a large BIOS carveout + small pagefile), hipMalloc reserves
@@ -1880,12 +2059,11 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             ms_r.dwLength = sizeof(ms_r);
             if (!vcache_hit_oom && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
             if (vcache_hit_oom && reclaimed >= min_commit && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
-            const int rem_in_last = ((actual_dyn - 1) % g.vcache_slots_per_slab) + 1;
-            const size_t sb = (size_t)rem_in_last * vcache_slot_sz;
-            (void)hipFree(g.vcache_slabs.back());
-            g.vcache_slabs.pop_back();
-            actual_dyn -= rem_in_last;
-            reclaimed += sb;
+            const VcacheSlab sl = g.vcache_pop_slab();
+            if (!g.vcache_slab_plan.empty()) g.vcache_slab_plan.pop_back();
+            (void)hipFree(sl.ptr);
+            actual_dyn = g.vcache_nslots;
+            reclaimed += sl.slab_bytes;
         }
         if (reclaimed > 0) {
             fprintf(stderr, "[load] GGUF Windows UMA commit guard: reclaimed %.2f GiB of vcache slabs for KV/DFly/RAM headroom (%d slots kept)\n",
@@ -1896,8 +2074,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     (void)vcache_hit_oom;
 #endif
     dyn_slots = actual_dyn;
-    dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
-    g.vcache_nslots = dyn_slots;
+    dyn_bytes = g.vcache_total_bytes();
     const uint64_t total_vram_arena = vb + dyn_bytes;
 #ifdef _WIN32
     // Verify remaining Windows commit charge before committing tier-2 CPU RAM experts; demote excess to tier-3 SSD ColdStore.
@@ -1980,9 +2157,8 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         if (hipHostMalloc((void**)&hbase, hb, hipHostMallocMapped) != hipSuccess) {
             (void)hipGetLastError();
             if (g.d_sec4) { (void)hipFree(g.d_sec4); g.d_sec4 = nullptr; }
-            for (auto* sl : g.vcache_slabs) if (sl) (void)hipFree(sl);
-            g.vcache_slabs.clear();
-            g.vcache_nslots = 0;
+            for (auto& sl : g.vcache_slabs) if (sl.ptr) (void)hipFree(sl.ptr);
+            g.vcache_clear_pool();
             for (auto& pr : g.peers) if (pr.d_sec4) { (void)hipSetDevice(pr.dev); (void)hipFree(pr.d_sec4); pr.d_sec4 = nullptr; }
             g.peers.clear();
             HCK(hipSetDevice(g.primary_gpu));

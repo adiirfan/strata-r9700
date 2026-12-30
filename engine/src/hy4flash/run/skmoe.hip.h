@@ -1539,7 +1539,6 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         const int P = M * MOE_TOPK;
         const skd::MoeWs w = skd::moe_ws_split(ws, P);
         const int eb = P < MOE_E ? P : MOE_E;
-        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
         const gq::HipArch arch = gq::hip_device_arch();
         const gq::ArchTuning tun = gq::arch_tuning(arch);
         const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
@@ -1558,6 +1557,9 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
                 return;
             }
 #endif
+        }
+        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+        if (M <= dec_lim) {
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
 #if !HY4_CUDA
             if (arch == gq::HipArch::Rdna35) {

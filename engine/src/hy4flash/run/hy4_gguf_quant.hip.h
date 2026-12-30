@@ -1006,6 +1006,33 @@ __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W
                     }
                 }
             }
+        } else if constexpr (FMT == FMT_G_IQ4_XS) {
+            static constexpr int8_t kq[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            const int ib = lane >> 2, l = lane & 3;
+            const int sh = (l >= 2) ? 4 : 0;
+            for (int s = 0; s < nsb; ++s) {
+                const uint8_t* b = rp + (size_t)s * 136;
+                const int ls = (int)((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | (int)(((ld16u(b + 2) >> (2 * ib)) & 3u) << 4);
+                const float dl = fp16_f32(ld16u(b)) * (float)(ls - 32);
+                const uint8_t* qp = b + 8 + ib * 16 + (l & 1) * 8;
+                const uint32_t u0 = ld32u(qp), u1 = ld32u(qp + 4);
+                const uint32_t wh0 = h2_pack((float)kq[(u0 >> sh) & 15u], (float)kq[(u0 >> (8 + sh)) & 15u]);
+                const uint32_t wh1 = h2_pack((float)kq[(u0 >> (16 + sh)) & 15u], (float)kq[(u0 >> (24 + sh)) & 15u]);
+                const uint32_t wh2 = h2_pack((float)kq[(u1 >> sh) & 15u], (float)kq[(u1 >> (8 + sh)) & 15u]);
+                const uint32_t wh3 = h2_pack((float)kq[(u1 >> (16 + sh)) & 15u], (float)kq[(u1 >> (24 + sh)) & 15u]);
+                const int k0 = s * 256 + lane * 8;
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m0 + m < M) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(X + (size_t)(m0 + m) * K + k0);
+                        float p = h2_dot_f32(wh0, xv.x, 0.f);
+                        p = h2_dot_f32(wh1, xv.y, p);
+                        p = h2_dot_f32(wh2, xv.z, p);
+                        p = h2_dot_f32(wh3, xv.w, p);
+                        acc[m] = fmaf(dl, p, acc[m]);
+                    }
+                }
+            }
         } else {
             for (int s = 0; s < nsb; ++s) {
                 float w[8];

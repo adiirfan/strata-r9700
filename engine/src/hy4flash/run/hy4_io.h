@@ -47,6 +47,9 @@ public:
     void set_drop_cache(bool on) {
 #ifndef _WIN32
         fadv_dontneed_ = on;
+#if defined(POSIX_FADV_RANDOM)
+        if (on && fd_ >= 0 && !direct_) posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+#endif
 #else
         (void)on;
 #endif

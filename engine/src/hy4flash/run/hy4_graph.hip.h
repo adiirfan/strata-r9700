@@ -910,7 +910,7 @@ public:
 #else
         const size_t margin = (size_t)(tot <= (10ull << 30) ? 200 : 320) << 20, tables_est = (size_t)41 * 16 * 8192;
 #endif
-        const size_t def_cap_mb = (tot >= (24ull << 30)) ? 640 : (tot >= (20ull << 30) ? 384 : (tot >= (14ull << 30) ? 256 : (tot >= (9ull << 30) ? 160 : 96)));
+        const size_t def_cap_mb = (tot >= (44ull << 30)) ? 640 : (tot >= (14ull << 30) ? 256 : (tot >= (9ull << 30) ? 160 : 96));
         const size_t cap_limit = getenv("HY4_PF_BUF_MB") ? ((size_t)std::max(64, atoi(getenv("HY4_PF_BUF_MB"))) << 20) : (def_cap_mb << 20);
         const size_t want_fr = margin + tables_est + 2 * cap_limit;
         if (fr < want_fr && vcache_nslots > 1) {
@@ -1059,6 +1059,18 @@ public:
     int vcache_max_swaps = 2;         // #636: bounded per-layer decode swaps prevent 24B H2D thrash storm
     uint64_t vcache_steps = 0;
     std::vector<VSlot> vslots;
+    std::vector<int> vc_cls_slots[GpuModel::VCACHE_MAX_CLASSES];  // O(1) per-class slot index lists on GPU 0
+    int vc_cls_cursor[GpuModel::VCACHE_MAX_CLASSES] = {0, 0, 0, 0};
+    void vcache_rebuild_cls_index() {
+        for (int c = 0; c < GpuModel::VCACHE_MAX_CLASSES; ++c) {
+            vc_cls_slots[c].clear();
+            vc_cls_cursor[c] = 0;
+        }
+        for (int s = 0; s < vcache_nslots; ++s) {
+            const int c = g.vcache_slot_class_of(s);
+            if (c >= 0 && c < GpuModel::VCACHE_MAX_CLASSES) vc_cls_slots[c].push_back(s);
+        }
+    }
     std::vector<int> vslot_of;        // [41*512]: slot index in [0, gpu_vcache_nslots) or -1
     std::vector<int8_t> vowner_gpu;   // [41*512]: -1 = CPU/SSD, 0 = primary GPU 0, 1..P = peer_runs[vowner-1] (single-owner!)
     std::vector<double> vscore;       // [41*512]: decayed routing score (scaled by vcache_inv_scale)
@@ -1130,6 +1142,7 @@ public:
         if (getenv("HY4_VCACHE_DECAY")) vcache_decay = std::max(0.80, std::min(0.999, atof(getenv("HY4_VCACHE_DECAY"))));
         if (getenv("HY4_VCACHE_MAX_SWAPS")) vcache_max_swaps = std::max(0, std::min(VPROM_RING, atoi(getenv("HY4_VCACHE_MAX_SWAPS"))));
         vslots.assign(vcache_nslots, VSlot{});
+        vcache_rebuild_cls_index();
         for (auto& pr : peer_runs) pr.vslots.assign(pr.vcache_nslots, VSlot{});
         vslot_of.assign(41 * 512, -1);
         vscore.assign(41 * 512, 0.0);
@@ -1189,28 +1202,50 @@ public:
         std::stable_sort(cands.begin(), cands.end());
         const int ng_vc = 1 + (int)peer_runs.size();
         std::vector<int> filled_g(ng_vc, 0);
+        // Size-class slot queues on GPU 0 so smaller quant layers fill small slots first,
+        // preserving large slots for larger quant layers (exact nested-capacity placement).
+        std::vector<int> g0_free_cls[GpuModel::VCACHE_MAX_CLASSES];
+        size_t g0_free_pos[GpuModel::VCACHE_MAX_CLASSES] = {0, 0, 0, 0};
+        for (int s = 0; s < vcache_nslots; ++s) {
+            const int c = g.vcache_slot_class_of(s);
+            if (c >= 0 && c < GpuModel::VCACHE_MAX_CLASSES) g0_free_cls[c].push_back(s);
+        }
         int total_filled = 0, rr = 0;
         for (const auto& pr_c : cands) {
             if (total_filled >= tot_dyn) break;
             const int idx = pr_c.second, l = idx / 512, e = idx % 512;
             CpuExpertView vw = cpu.view(l, e);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
+            const int need_c = g.vcache_class_for_bytes(vw.body_bytes);
             int chosen_g = -1;
+            int g0_pick_c = -1;
             for (int k = 0; k < ng_vc; ++k) {
                 const int gi = (rr + k) % ng_vc;
-                const int cap_g = (gi == 0) ? vcache_nslots : peer_runs[(size_t)(gi - 1)].vcache_nslots;
-                if (filled_g[gi] < cap_g) {
-                    chosen_g = gi;
-                    rr = (gi + 1) % ng_vc;
-                    break;
+                if (gi == 0) {
+                    for (int c = need_c; c < g.vcache_nclasses; ++c) {
+                        if (g0_free_pos[c] < g0_free_cls[c].size()) { g0_pick_c = c; break; }
+                    }
+                    if (g0_pick_c >= 0) {
+                        chosen_g = 0;
+                        rr = (gi + 1) % ng_vc;
+                        break;
+                    }
+                } else {
+                    const int cap_g = peer_runs[(size_t)(gi - 1)].vcache_nslots;
+                    if (filled_g[gi] < cap_g) {
+                        chosen_g = gi;
+                        rr = (gi + 1) % ng_vc;
+                        break;
+                    }
                 }
             }
-            if (chosen_g < 0) break;
-            const int slot_s = filled_g[chosen_g]++;
+            if (chosen_g < 0) continue;
+            const int slot_s = (chosen_g == 0) ? g0_free_cls[g0_pick_c][g0_free_pos[g0_pick_c]++] : filled_g[chosen_g];
+            const int fill_ord = filled_g[chosen_g]++;
             if (chosen_g == 0) {
                 const uint64_t slot_off = g.vcache_slot_off(slot_s);
-                const int rp = slot_s % VPROM_RING;
-                if (slot_s >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
+                const int rp = fill_ord % VPROM_RING;
+                if (fill_ord >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
                 std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
                 HCK(hipMemcpyAsync(g.vcache_slot_ptr(slot_s), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, st2));
                 HCK(hipEventRecord(vprom[rp].ev_done, st2));
@@ -1224,9 +1259,9 @@ public:
                 PeerRun& pr = peer_runs[(size_t)(chosen_g - 1)];
                 const PeerGpu& gp = g.peers[pr.peer_idx];
                 const uint64_t slot_off = gp.vcache_slot_off(slot_s);
-                const int rp = slot_s % PeerRun::PEER_VPROM_RING;
+                const int rp = fill_ord % PeerRun::PEER_VPROM_RING;
                 HCK(hipSetDevice(pr.dev));
-                if (slot_s >= PeerRun::PEER_VPROM_RING) HCK(hipEventSynchronize(pr.vprom[rp].ev_done));
+                if (fill_ord >= PeerRun::PEER_VPROM_RING) HCK(hipEventSynchronize(pr.vprom[rp].ev_done));
                 std::memcpy(pr.vprom[rp].h_stg, vw.body, vw.body_bytes);
                 HCK(hipMemcpyAsync(gp.vcache_slot_ptr(slot_s), pr.vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
                 HCK(hipEventRecord(pr.vprom[rp].ev_done, pr.st_vprom));
@@ -1258,8 +1293,10 @@ public:
             }
         }
         HCK(hipSetDevice(g.primary_gpu));
-        fprintf(stderr, "[vcache] pre-populated %d/%d adaptive VRAM slots across %d GPU(s) (%.2f GB, decay=%.3f, max_swaps=%d) in %.2f s\n",
-                total_filled, tot_dyn, ng_vc, (total_filled * (double)vcache_slot_bytes) / 1e9, vcache_decay, vcache_max_swaps, now_s() - t0);
+        double total_vc_gb = g.vcache_total_bytes() / 1e9;
+        for (const auto& pr : peer_runs) total_vc_gb += (pr.vcache_nslots * (double)pr.vcache_slot_bytes) / 1e9;
+        fprintf(stderr, "[vcache] pre-populated %d/%d adaptive VRAM slots across %d GPU(s) (%.2f GB, %d size-class(es), decay=%.3f, max_swaps=%d) in %.2f s\n",
+                total_filled, tot_dyn, ng_vc, total_vc_gb, g.vcache_nclasses, vcache_decay, vcache_max_swaps, now_s() - t0);
     }
     void vcache_poll_commit() {
         for (int p = 0; p < VPROM_RING; ++p) {
@@ -1360,43 +1397,59 @@ public:
         if (buf_idx < 0 || buf_idx >= pf_nbuf || !d_scratch[buf_idx]) return;
         if (getenv("HY4_PF_D2D_VCACHE") && atoi(getenv("HY4_PF_D2D_VCACHE")) == 0) return;
         const double pf_margin = (double)ap_cfg.admit_margin;
-        struct D2dCand { double sc; int e; size_t dev_off; };
+        struct D2dCand { double sc; int e; size_t dev_off; size_t bytes; };
         std::vector<D2dCand> cands;
         cands.reserve(G.exp_offs.size());
+        size_t min_cand_b = SIZE_MAX;
         for (const auto& eo : G.exp_offs) {
             const int e = eo.first;
             const int idx = ml * 512 + e;
             if (g.expert_mask.active() && g.expert_mask.is_masked(ml, e)) continue;
-            if (g.experts[idx].tier == 2 && !vram_flag[idx] && cpu.resident(ml, e))
-                cands.push_back({vscore[idx], e, eo.second});
+            if (g.experts[idx].tier == 2 && !vram_flag[idx] && cpu.resident(ml, e)) {
+                CpuExpertView vw = cpu.view(ml, e);
+                if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
+                min_cand_b = std::min<size_t>(min_cand_b, (size_t)vw.body_bytes);
+                cands.push_back({vscore[idx], e, eo.second, vw.body_bytes});
+            }
         }
         if (cands.empty()) return;
-        // Only evict slots belonging to layers <= ml (already executed in this prefill pass -> 100% race-free!).
-        struct VicSlot { double sc; int s; };
+        const int layer_cls = g.vcache_class_for_bytes(min_cand_b);
+        // Only evict slots belonging to layers <= ml (already executed in this prefill pass -> 100% race-free!)
+        // whose capacity fits this layer's expert size, preferring exact-class victims first.
+        struct VicSlot { double eff_sc; double sc; int s; };
         std::vector<VicSlot> vics;
         vics.reserve((size_t)std::min(vcache_nslots, (ml + 1) * 256));
         for (int s = 0; s < vcache_nslots; ++s) {
             const int vl = vslots[s].layer;
             if (vl > ml || vl == -2) continue;
+            if (g.vcache_slot_cap(s) < min_cand_b) continue;
             if (ap_cd.protected_slot(vcache_flat_slot(0, s), ap_cfg.cooldown_rounds)) continue;
             const double sc = (vl >= 0) ? vscore[vl * 512 + vslots[s].expert] : -1.0;
-            vics.push_back({sc, s});
+            const bool exact = (g.vcache_slot_class_of(s) == layer_cls);
+            const double eff_sc = (sc < 0.0) ? (exact ? -2.0 : -1.0) : (exact ? sc : (sc * 1.25 + 1e-6));
+            vics.push_back({eff_sc, sc, s});
         }
         if (vics.empty()) return;
         std::sort(cands.begin(), cands.end(), [](const D2dCand& a, const D2dCand& b) { return a.sc > b.sc; });
-        std::sort(vics.begin(), vics.end(), [](const VicSlot& a, const VicSlot& b) { return a.sc < b.sc; });
-        const int lim = std::min((int)cands.size(), (int)vics.size());
+        std::sort(vics.begin(), vics.end(), [](const VicSlot& a, const VicSlot& b) { return a.eff_sc < b.eff_sc; });
         const int empty_cap = std::max(16, (vcache_nslots + 40) / 41);  // #636: prevent early layers 0..12 from starving layers 13..40!
         int swapped = 0, empty_used = 0;
-        for (int i = 0; i < lim; ++i) {
-            if (cands[i].sc <= 0.0) break;
-            if (vics[i].sc < 0.0 && empty_used >= empty_cap) continue;
-            if (cands[i].sc <= vics[i].sc * pf_margin) break;
-            const int ne = cands[i].e;
+        size_t vi = 0;
+        for (size_t ci = 0; ci < cands.size() && vi < vics.size(); ++ci) {
+            if (cands[ci].sc <= 0.0) break;
+            size_t pick = vi;
+            while (pick < vics.size()) {
+                if (vics[pick].sc < 0.0 && empty_used >= empty_cap) { ++pick; continue; }
+                if (g.vcache_slot_cap(vics[pick].s) >= cands[ci].bytes) break;
+                ++pick;
+            }
+            if (pick >= vics.size()) break;
+            if (cands[ci].sc <= vics[pick].sc * pf_margin) continue;
+            const int ne = cands[ci].e;
             const int nidx = ml * 512 + ne;
-            CpuExpertView vw = cpu.view(ml, ne);
-            if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
-            const int s = vics[i].s;
+            const int s = vics[pick].s;
+            if (pick != vi) std::swap(vics[pick], vics[vi]);
+            ++vi;
             const int ol = vslots[s].layer, oe = vslots[s].expert;
             if (ol >= 0) {
                 const int oidx = ol * 512 + oe;
@@ -1407,7 +1460,7 @@ public:
             } else {
                 ++empty_used;
             }
-            HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), d_scratch[buf_idx] + cands[i].dev_off, vw.body_bytes, hipMemcpyDeviceToDevice, st));
+            HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), d_scratch[buf_idx] + cands[ci].dev_off, cands[ci].bytes, hipMemcpyDeviceToDevice, st));
             vslots[s] = {ml, ne};
             vslot_of[nidx] = s;
             vowner_gpu[nidx] = 0;
@@ -1455,25 +1508,36 @@ public:
         }
         HCK(hipSetDevice(g.primary_gpu));
         struct GSlot { double sc; int g_ord; int s; };
-        std::vector<GSlot> in_slots;
-        in_slots.reserve((size_t)tot_dyn);
+        const int ncls = std::max(1, g.vcache_nclasses);
+        std::vector<GSlot> in_by_cls[GpuModel::VCACHE_MAX_CLASSES];
+        size_t cls_pos[GpuModel::VCACHE_MAX_CLASSES] = {0, 0, 0, 0};
+        size_t total_in = 0;
+        double min_in = 1e30;
         for (int s = 0; s < vcache_nslots; ++s) {
             if (ap_cd.protected_slot(vcache_flat_slot(0, s), ap_cfg.cooldown_rounds)) continue;
             const int l = vslots[s].layer, e = vslots[s].expert;
-            in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, 0, s});
+            const double sc = (l >= 0) ? vscore[l * 512 + e] : -1.0;
+            const int c = std::max(0, std::min(ncls - 1, g.vcache_slot_class_of(s)));
+            in_by_cls[c].push_back({sc, 0, s});
+            if (sc < min_in) min_in = sc;
+            ++total_in;
         }
         for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
             const auto& pr = peer_runs[pi];
             for (int s = 0; s < pr.vcache_nslots; ++s) {
                 if (ap_cd.protected_slot(vcache_flat_slot((int)(1 + pi), s), ap_cfg.cooldown_rounds)) continue;
                 const int l = pr.vslots[s].layer, e = pr.vslots[s].expert;
-                in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, (int)(1 + pi), s});
+                const double sc = (l >= 0) ? vscore[l * 512 + e] : -1.0;
+                in_by_cls[ncls - 1].push_back({sc, (int)(1 + pi), s});
+                if (sc < min_in) min_in = sc;
+                ++total_in;
             }
         }
-        if (in_slots.empty()) { flush_d2d_table(); ap_cd.advance_round(); return; }
-        std::sort(in_slots.begin(), in_slots.end(), [](const GSlot& a, const GSlot& b) { return a.sc < b.sc; });
+        if (total_in == 0) { flush_d2d_table(); ap_cd.advance_round(); return; }
+        for (int c = 0; c < ncls; ++c) {
+            std::sort(in_by_cls[c].begin(), in_by_cls[c].end(), [](const GSlot& a, const GSlot& b) { return a.sc < b.sc; });
+        }
         std::vector<std::pair<double, int>> hot_cpu;
-        const double min_in = in_slots[0].sc;
         const double pf_margin = (double)ap_cfg.admit_margin;  // 1.25x ARCH-12 anti-thrash margin
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
@@ -1484,16 +1548,28 @@ public:
             }
         if (hot_cpu.empty()) { flush_d2d_table(); ap_cd.advance_round(); return; }
         std::sort(hot_cpu.rbegin(), hot_cpu.rend());
-        const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)in_slots.size(), std::max(128, (tot_dyn * 3) / 4)});
+        const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)total_in, std::max(128, (tot_dyn * 3) / 4)});
         int swapped = 0;
         std::vector<int> sw_g(1 + peer_runs.size(), 0);
-        for (int i = 0; i < max_swaps; ++i) {
-            if (hot_cpu[i].first <= in_slots[i].sc * pf_margin) break;
-            const int g_ord = in_slots[i].g_ord;
-            const int s = in_slots[i].s;
+        for (size_t i = 0; i < hot_cpu.size() && swapped < max_swaps; ++i) {
+            const double cand_sc = hot_cpu[i].first;
             const int nidx = hot_cpu[i].second, nl = nidx / 512, ne = nidx % 512;
             CpuExpertView vw = cpu.view(nl, ne);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
+            const int c0 = g.vcache_class_for_bytes(vw.body_bytes);
+            // Exact-class preference first, then smallest larger class that beats pf_margin (laminar matroid optimum!)
+            int pick_c = -1;
+            for (int c = c0; c < ncls; ++c) {
+                if (cls_pos[c] < in_by_cls[c].size() && cand_sc > in_by_cls[c][cls_pos[c]].sc * pf_margin) {
+                    pick_c = c;
+                    break;
+                }
+            }
+            if (pick_c < 0) continue;
+            const GSlot vic = in_by_cls[pick_c][cls_pos[pick_c]++];
+            const int g_ord = vic.g_ord;
+            const int s = vic.s;
+            if (g_ord == 0 && vw.body_bytes > g.vcache_slot_cap(s)) continue;
             const bool direct_dma = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
             if (g_ord == 0) {
                 const int old_l = vslots[s].layer, old_e = vslots[s].expert;
@@ -1642,7 +1718,8 @@ public:
         for (int p = 0; p < VPROM_RING && n_free_rp < n_cands; ++p)
             if (!vprom[p].inflight) free_rp[n_free_rp++] = p;
         int want_v = 0;
-        const int h2d_limit = in_warmup ? 8 : 4;
+        const bool large_vc = (tot_dyn >= 5000);
+        const int h2d_limit = in_warmup ? 8 : (large_vc ? ((T <= 2) ? 1 : 2) : 4);
         const int h2d_cap = std::min(h2d_limit, std::max(n_free_rp, (int)peer_runs.size() * 4));
         int h2d_want = 0;
         for (int ci = 0; ci < n_cands; ++ci) {
@@ -1652,43 +1729,71 @@ public:
             else if (h2d_want < h2d_cap) { ++h2d_want; ++want_v; }
         }
         if (want_v == 0) return;
-        // Rotating windowed top-K coldest victim scan across ALL GPUs' dynamic vcache slots!
+        // O(1) bounded per-class rotating top-K coldest victim scan (avoids full-cache scans & global-min thrashing!).
+        size_t layer_need_bytes = 0;
+        for (int ci = 0; ci < n_cands; ++ci) {
+            CpuExpertView vw0 = cpu.view(cand_idx[ci] / 512, cand_idx[ci] % 512);
+            if (vw0.body && vw0.body_bytes > layer_need_bytes) layer_need_bytes = vw0.body_bytes;
+        }
+        const int layer_need_cls = g.vcache_class_for_bytes(layer_need_bytes);
         int vic_slot[VPROM_RING];
         int vic_gpu[VPROM_RING];
+        double vic_eff[VPROM_RING];
         double vic_score[VPROM_RING];
         int n_vic = 0;
-        const int scan_n = std::min(tot_dyn, 1536);
-        int flat = vc_scan_cursor % tot_dyn;
-        for (int k = 0; k < scan_n; ++k) {
-            int rem = flat, g_ord = 0;
-            if (rem >= vcache_nslots) {
-                rem -= vcache_nslots;
-                g_ord = 1;
-                while (g_ord <= (int)peer_runs.size() && rem >= peer_runs[(size_t)(g_ord - 1)].vcache_nslots) {
-                    rem -= peer_runs[(size_t)(g_ord - 1)].vcache_nslots;
-                    ++g_ord;
-                }
-            }
+        auto consider_vic = [&](int g_ord, int rem, bool exact) {
             const VSlot vs = (g_ord == 0) ? vslots[rem] : peer_runs[(size_t)(g_ord - 1)].vslots[rem];
-            if (vs.layer != -2 && !ap_cd.protected_slot(vcache_flat_slot(g_ord, rem), ap_cfg.cooldown_rounds)) {
-                const double sc = (vs.layer >= 0) ? vscore[vs.layer * 512 + vs.expert] : -1.0;
-                if (n_vic < want_v || sc < vic_score[n_vic - 1]) {
-                    int pos = (n_vic < want_v) ? n_vic++ : (want_v - 1);
-                    while (pos > 0 && sc < vic_score[pos - 1]) {
-                        vic_score[pos] = vic_score[pos - 1];
-                        vic_slot[pos] = vic_slot[pos - 1];
-                        vic_gpu[pos] = vic_gpu[pos - 1];
-                        --pos;
-                    }
-                    vic_score[pos] = sc;
-                    vic_slot[pos] = rem;
-                    vic_gpu[pos] = g_ord;
+            if (vs.layer == -2 || ap_cd.protected_slot(vcache_flat_slot(g_ord, rem), ap_cfg.cooldown_rounds)) return;
+            const double sc = (vs.layer >= 0) ? vscore[vs.layer * 512 + vs.expert] : -1.0;
+            const double eff = (sc < 0.0) ? (exact ? -2.0 : -1.0) : (exact ? sc : (sc * 1.25 + 1e-6));
+            if (n_vic < want_v || eff < vic_eff[n_vic - 1]) {
+                int pos = (n_vic < want_v) ? n_vic++ : (want_v - 1);
+                while (pos > 0 && eff < vic_eff[pos - 1]) {
+                    vic_eff[pos] = vic_eff[pos - 1];
+                    vic_score[pos] = vic_score[pos - 1];
+                    vic_slot[pos] = vic_slot[pos - 1];
+                    vic_gpu[pos] = vic_gpu[pos - 1];
+                    --pos;
                 }
+                vic_eff[pos] = eff;
+                vic_score[pos] = sc;
+                vic_slot[pos] = rem;
+                vic_gpu[pos] = g_ord;
             }
-            if (++flat == tot_dyn) flat = 0;
+        };
+        const int ncls_vc = std::max(1, g.vcache_nclasses);
+        for (int c = layer_need_cls; c < ncls_vc; ++c) {
+            const auto& sl_vec = vc_cls_slots[c];
+            const int cn = (int)sl_vec.size();
+            if (cn <= 0) continue;
+            const bool exact = (c == layer_need_cls);
+            const int win_n = exact ? std::min(cn, (ncls_vc == 1) ? 1536 : 384) : std::min(cn, 64);
+            int cur = vc_cls_cursor[c] % cn;
+            for (int k = 0; k < win_n; ++k) {
+                const int s = sl_vec[(size_t)cur];
+                if (g.vcache_slot_cap(s) >= layer_need_bytes) consider_vic(0, s, exact);
+                if (++cur == cn) cur = 0;
+            }
+            vc_cls_cursor[c] = cur;
         }
-        vc_scan_cursor = flat;
-        int vi = 0, rpi = 0, h2d_used = 0;
+        if (!peer_runs.empty()) {
+            const int p_tot = tot_dyn - vcache_nslots;
+            if (p_tot > 0) {
+                const int scan_p = std::min(p_tot, 512);
+                int pf = vc_scan_cursor % p_tot;
+                for (int k = 0; k < scan_p; ++k) {
+                    int rem = pf, g_ord = 1;
+                    while (g_ord <= (int)peer_runs.size() && rem >= peer_runs[(size_t)(g_ord - 1)].vcache_nslots) {
+                        rem -= peer_runs[(size_t)(g_ord - 1)].vcache_nslots;
+                        ++g_ord;
+                    }
+                    if (g_ord <= (int)peer_runs.size()) consider_vic(g_ord, rem, layer_need_cls == ncls_vc - 1);
+                    if (++pf == p_tot) pf = 0;
+                }
+                vc_scan_cursor = pf;
+            }
+        }
+        int vi = 0, rpi = 0, h2d_used = 0, bounce_used = 0;
         int tot_static_vram = (int)g.n_vram_experts;
         for (const auto& gp : g.peers) tot_static_vram += (int)gp.n_experts;
         const bool small_vc = (tot_static_vram + tot_dyn) < 3148;
@@ -1698,16 +1803,22 @@ public:
             const int nl = best_miss / 512, ne = best_miss % 512;
             const int g_ord = vic_gpu[vi];
             const bool is_d2d = (g_ord == 0) && gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
+            const double base_hyst = large_vc ? (is_d2d ? (double)ap_cfg.admit_margin : 1.55) : (double)ap_cfg.admit_margin;
             const double hyst = in_warmup ? (is_d2d ? 1.05 : 1.15)
-                                          : std::max((double)ap_cfg.admit_margin, small_vc ? (is_d2d ? 1.35 : 1.65) : (double)ap_cfg.admit_margin);
+                                          : std::max(base_hyst, small_vc ? (is_d2d ? 1.35 : 1.65) : base_hyst);
             // #636: 2-hit admission filter when evicting an occupied slot so one-hit-wonders never thrash warm experts!
             if (vic_score[vi] >= 0.0 && (size_t)best_miss < vc_hits_cnt.size() && vc_hits_cnt[(size_t)best_miss] < 2u) continue;
             if (!in_warmup && small_vc && vic_score[vi] >= 0.0 && cand_sc[ci] < 2.0 * vcache_inv_scale) continue;
             if (cand_sc[ci] <= vic_score[vi] * hyst) continue;
             CpuExpertView vw = cpu.view(nl, ne);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
+            if (g_ord == 0 && vw.body_bytes > g.vcache_slot_cap(vic_slot[vi])) continue;
             if (g_ord == 0) {
-                if (!is_d2d && (h2d_used >= h2d_cap || rpi >= n_free_rp)) continue;
+                if (!is_d2d) {
+                    if (h2d_used >= h2d_cap || rpi >= n_free_rp) continue;
+                    const bool is_direct_cand = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
+                    if (!is_direct_cand && !in_warmup && bounce_used >= 1) continue;
+                }
                 const int victim = vic_slot[vi++];
                 const int ol = vslots[victim].layer, oe = vslots[victim].expert;
                 if (ol >= 0) {
@@ -1745,6 +1856,7 @@ public:
                     if (direct_dma) {
                         HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pst));
                     } else {
+                        ++bounce_used;
                         std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
                         HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pst));
                     }
@@ -1808,7 +1920,7 @@ public:
     }
     // Reclaim tail vcache slabs back to the GPU allocator (down to 0 slabs if needed) for KV growth, DFly2, or on-demand Vision!
     bool vcache_release_vram(size_t need_free) {
-        if (g.vcache_slabs.empty() || g.vcache_slots_per_slab <= 0) return false;
+        if (g.vcache_slabs.empty()) return false;
         vcache_flush();
         HCK(hipDeviceSynchronize());
         int freed_slabs = 0;
@@ -1816,8 +1928,8 @@ public:
         size_t fr = 0, tot = 0;
         gpu_mem_avail(fr, tot);
         while (fr < need_free && !g.vcache_slabs.empty()) {
-            const int cut = (int)(g.vcache_slabs.size() - 1) * g.vcache_slots_per_slab;
-            const int take = vcache_nslots - cut;
+            const VcacheSlab sl = g.vcache_pop_slab();
+            const int cut = sl.first_slot;
             for (int s = cut; s < vcache_nslots; ++s) {
                 const int ol = vslots[s].layer, oe = vslots[s].expert;
                 if (ol >= 0) {
@@ -1828,27 +1940,26 @@ public:
                     h_experts[oidx].pad = 1;
                 }
             }
-            HCK(hipFree(g.vcache_slabs.back()));
-            g.vcache_slabs.pop_back();
+            HCK(hipFree(sl.ptr));
             vcache_nslots = cut;
-            g.vcache_nslots = cut;
-            vslots.resize(cut);
+            vslots.resize((size_t)cut);
             ++freed_slabs;
-            freed_bytes += (size_t)take * vcache_slot_bytes;
+            freed_bytes += sl.slab_bytes;
             gpu_mem_avail(fr, tot);
         }
         if (freed_slabs > 0) {
+            vcache_rebuild_cls_index();
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
             ++vcache_ver;
             fprintf(stderr, "[vcache] released %d slab(s) (%.2f GB) -> %d adaptive slots (%.2f GB) remain\n",
-                    freed_slabs, freed_bytes / 1e9, vcache_nslots, (vcache_nslots * (double)vcache_slot_bytes) / 1e9);
+                    freed_slabs, freed_bytes / 1e9, vcache_nslots, g.vcache_total_bytes() / 1e9);
         }
         return fr >= need_free;
     }
 
     // A3: Reclaim Vision-evicted expert cache slabs back up to vcache_target_nslots once Vision finishes/unloads!
     int vcache_reclaim_vram() {
-        if (!hyb || vcache_target_nslots <= vcache_nslots || g.vcache_slots_per_slab <= 0 || vcache_slot_bytes == 0) return 0;
+        if (!hyb || vcache_target_nslots <= vcache_nslots || g.vcache_slab_plan.empty() || vcache_slot_bytes == 0) return 0;
         vcache_flush();
         HCK(hipDeviceSynchronize());
         size_t fr = 0, tot = 0;
@@ -1856,26 +1967,36 @@ public:
         const size_t floor_b = std::max<size_t>(512ull << 20, (size_t)(wddm_vram_floor_gb(tot) * 1e9));
         const int old_slots = vcache_nslots;
         int added_slabs = 0;
-        while (vcache_nslots < vcache_target_nslots) {
-            const int take = std::min(g.vcache_slots_per_slab, vcache_target_nslots - vcache_nslots);
-            const size_t sb = (size_t)take * vcache_slot_bytes;
+        size_t added_bytes = 0;
+        while (vcache_nslots < vcache_target_nslots && g.vcache_slabs.size() < g.vcache_slab_plan.size()) {
+            const VcacheSlab& plan_sl = g.vcache_slab_plan[g.vcache_slabs.size()];
+            const int take = std::min(plan_sl.nslots, vcache_target_nslots - vcache_nslots);
+            if (take <= 0) break;
+            const size_t sb = (size_t)take * plan_sl.slot_bytes;
             if (fr < sb + floor_b) break;
             uint8_t* ptr = nullptr;
             if (hipMalloc((void**)&ptr, sb) != hipSuccess) {
                 (void)hipGetLastError();
                 break;
             }
-            g.vcache_slabs.push_back(ptr);
-            vcache_nslots += take;
-            g.vcache_nslots = vcache_nslots;
+            g.vcache_push_slab(ptr, plan_sl.slot_bytes, take, plan_sl.cls, false);
+            vcache_nslots = g.vcache_nslots;
             vslots.resize((size_t)vcache_nslots, VSlot{});
             ++added_slabs;
+            added_bytes += sb;
             gpu_mem_avail(fr, tot);
         }
         const int added_slots = vcache_nslots - old_slots;
         if (added_slots <= 0) return 0;
+        vcache_rebuild_cls_index();
         ap_cd.resize((size_t)total_vcache_nslots());
-        // Pre-populate reclaimed slots with highest-vscore non-resident tier-2 CPU experts
+        // Pre-populate reclaimed slots with highest-vscore non-resident tier-2 CPU experts matching size class
+        std::vector<int> rec_cls[GpuModel::VCACHE_MAX_CLASSES];
+        size_t rec_pos[GpuModel::VCACHE_MAX_CLASSES] = {0, 0, 0, 0};
+        for (int s = old_slots; s < vcache_nslots; ++s) {
+            const int c = g.vcache_slot_class_of(s);
+            if (c >= 0 && c < GpuModel::VCACHE_MAX_CLASSES) rec_cls[c].push_back(s);
+        }
         std::vector<std::pair<double, int>> cands;
         cands.reserve(41 * 512);
         for (int l = 0; l < 41; ++l) {
@@ -1890,11 +2011,17 @@ public:
         std::sort(cands.rbegin(), cands.rend());
         int filled = 0;
         for (const auto& kv : cands) {
-            if (old_slots + filled >= vcache_nslots) break;
+            if (filled >= added_slots) break;
             const int idx = kv.second, l = idx / 512, e = idx % 512;
             CpuExpertView vw = cpu.view(l, e);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
-            const int s = old_slots + filled;
+            const int c0 = g.vcache_class_for_bytes(vw.body_bytes);
+            int pick_c = -1;
+            for (int c = c0; c < g.vcache_nclasses; ++c) {
+                if (rec_pos[c] < rec_cls[c].size()) { pick_c = c; break; }
+            }
+            if (pick_c < 0) continue;
+            const int s = rec_cls[pick_c][rec_pos[pick_c]++];
             const int rp = filled % VPROM_RING;
             const bool direct_dma = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
             if (direct_dma) {
@@ -1921,7 +2048,7 @@ public:
         hipv2::hip_v2_stats().vc_reclaims.fetch_add((uint64_t)added_slots, std::memory_order_relaxed);
 #endif
         fprintf(stderr, "[vcache] reclaimed %d slab(s) (+%d slots, %d populated, %.2f GB) -> %d/%d adaptive slots active\n",
-                added_slabs, added_slots, filled, (added_slots * (double)vcache_slot_bytes) / 1e9, vcache_nslots, vcache_target_nslots);
+                added_slabs, added_slots, filled, added_bytes / 1e9, vcache_nslots, vcache_target_nslots);
         return added_slots;
     }
 
